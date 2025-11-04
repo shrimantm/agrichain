@@ -1,0 +1,413 @@
+{
+  "info": {
+    "name": "Agrichain API Collection",
+    "_postman_id": "agrichain-api-v1",
+    "description": "Complete API collection for Agrichain platform",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000/api",
+      "type": "string"
+    },
+    {
+      "key": "token",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Authentication",
+      "item": [
+        {
+          "name": "Signup Farmer",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"farmer@test.com\",\n  \"password\": \"password123\",\n  \"name\": \"Test Farmer\",\n  \"role\": \"farmer\",\n  \"phone\": \"+1234567890\",\n  \"address\": \"123 Farm Road\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/signup",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "signup"]
+            }
+          }
+        },
+        {
+          "name": "Signup Retailer",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"retailer@test.com\",\n  \"password\": \"password123\",\n  \"name\": \"Test Retailer\",\n  \"role\": \"retailer\",\n  \"phone\": \"+1234567891\",\n  \"address\": \"456 Market Street\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/signup",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "signup"]
+            }
+          }
+        },
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var jsonData = pm.response.json();",
+                  "pm.environment.set(\"token\", jsonData.data.token);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"farmer@test.com\",\n  \"password\": \"password123\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/auth/login",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "login"]
+            }
+          }
+        },
+        {
+          "name": "Get Profile",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/auth/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["auth", "me"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Products",
+      "item": [
+        {
+          "name": "Get All Products",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/products",
+              "host": ["{{baseUrl}}"],
+              "path": ["products"]
+            }
+          }
+        },
+        {
+          "name": "Get Product By ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/products/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["products", "1"]
+            }
+          }
+        },
+        {
+          "name": "Create Product",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {"key": "name", "value": "Fresh Tomatoes", "type": "text"},
+                {"key": "description", "value": "Organic red tomatoes", "type": "text"},
+                {"key": "category", "value": "Vegetables", "type": "text"},
+                {"key": "quantity", "value": "100", "type": "text"},
+                {"key": "unit", "value": "kg", "type": "text"},
+                {"key": "base_price", "value": "5.50", "type": "text"},
+                {"key": "image", "type": "file", "src": ""}
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/products",
+              "host": ["{{baseUrl}}"],
+              "path": ["products"]
+            }
+          }
+        },
+        {
+          "name": "Update Product",
+          "request": {
+            "method": "PUT",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"base_price\": 6.00,\n  \"quantity\": 80\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/products/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["products", "1"]
+            }
+          }
+        },
+        {
+          "name": "Get Farmer Products",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/products/farmer/my-products",
+              "host": ["{{baseUrl}}"],
+              "path": ["products", "farmer", "my-products"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Bids",
+      "item": [
+        {
+          "name": "Place Bid",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"product_id\": 1,\n  \"bid_amount\": 6.50,\n  \"quantity_requested\": 50,\n  \"message\": \"Interested in regular supply\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bids",
+              "host": ["{{baseUrl}}"],
+              "path": ["bids"]
+            }
+          }
+        },
+        {
+          "name": "Get Bids By Product",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bids/product/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["bids", "product", "1"]
+            }
+          }
+        },
+        {
+          "name": "Get My Bids (Retailer)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bids/my-bids",
+              "host": ["{{baseUrl}}"],
+              "path": ["bids", "my-bids"]
+            }
+          }
+        },
+        {
+          "name": "Get Received Bids (Farmer)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bids/received",
+              "host": ["{{baseUrl}}"],
+              "path": ["bids", "received"]
+            }
+          }
+        },
+        {
+          "name": "Accept Bid (Stored Procedure)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bids/accept/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["bids", "accept", "1"]
+            }
+          }
+        },
+        {
+          "name": "Reject Bid",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/bids/reject/2",
+              "host": ["{{baseUrl}}"],
+              "path": ["bids", "reject", "2"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Orders",
+      "item": [
+        {
+          "name": "Get All Orders",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders"]
+            }
+          }
+        },
+        {
+          "name": "Get Order By ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders", "1"]
+            }
+          }
+        },
+        {
+          "name": "Get Order Stats",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/stats",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders", "stats"]
+            }
+          }
+        },
+        {
+          "name": "Release Escrow (Stored Procedure)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/release-escrow/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders", "release-escrow", "1"]
+            }
+          }
+        },
+        {
+          "name": "Refund Escrow (Stored Procedure)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/refund-escrow/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders", "refund-escrow", "1"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Delivery",
+      "item": [
+        {
+          "name": "Get Delivery Logs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/delivery/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["delivery", "1"]
+            }
+          }
+        },
+        {
+          "name": "Get Delivery Timeline",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/delivery/1/timeline",
+              "host": ["{{baseUrl}}"],
+              "path": ["delivery", "1", "timeline"]
+            }
+          }
+        },
+        {
+          "name": "Add Delivery Log",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"orderId\": 1,\n  \"status\": \"In Transit\",\n  \"location\": \"Highway 101\",\n  \"notes\": \"Package on the way\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/delivery",
+              "host": ["{{baseUrl}}"],
+              "path": ["delivery"]
+            }
+          }
+        },
+        {
+          "name": "Mark Delivery Complete",
+          "request": {
+            "method": "PUT",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"location\": \"Destination\",\n  \"notes\": \"Delivered successfully\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/delivery/1/complete",
+              "host": ["{{baseUrl}}"],
+              "path": ["delivery", "1", "complete"]
+            }
+          }
+        },
+        {
+          "name": "Add Review",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"orderId\": 1,\n  \"rating\": 5,\n  \"comment\": \"Excellent quality and fast delivery!\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/delivery/review",
+              "host": ["{{baseUrl}}"],
+              "path": ["delivery", "review"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

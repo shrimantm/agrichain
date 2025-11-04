@@ -1,0 +1,40 @@
+{
+  "name": "agrichain-backend",
+  "version": "1.0.0",
+  "description": "Agrichain backend API - Farmer-Retailer bidding platform",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "nodemon app.js",
+    "setup-db": "node scripts/setup-supabase.js",
+    "check-tables": "node scripts/check-supabase-tables.js",
+    "test-supabase": "node scripts/test-supabase.js",
+    "setup-mysql": "node scripts/setup-database.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "agriculture",
+    "bidding",
+    "marketplace",
+    "farmer",
+    "retailer"
+  ],
+  "author": "Agrichain Team",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.18.2",
+    "@supabase/supabase-js": "^2.38.5",
+    "mongodb": "^6.3.0",
+    "jsonwebtoken": "^9.0.2",
+    "bcryptjs": "^2.4.3",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5",
+    "multer": "^1.4.4"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
