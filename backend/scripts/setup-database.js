@@ -7,13 +7,15 @@
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const { pool, query, closePool } = require('../config/postgres');
+const { createDirectPool } = require('../config/postgres');
 const { connectMongo, getDB, closeMongo } = require('../config/mongo');
 
 const setupDatabase = async () => {
+  const directPool = createDirectPool();
+  const query = (text, params = []) => directPool.query(text, params);
   try {
-    console.log('🔗 Connecting to PostgreSQL and MongoDB...');
-    await pool.query('SELECT 1');
+    console.log('🔗 Connecting to PostgreSQL (direct) and MongoDB...');
+    await directPool.query('SELECT 1');
     await connectMongo();
     const mongodb = getDB();
 
@@ -21,10 +23,10 @@ const setupDatabase = async () => {
     const schemaPath = path.join(__dirname, '../sql/supabase_schema.sql');
     const functionsPath = path.join(__dirname, '../sql/supabase_functions.sql');
     if (fs.existsSync(schemaPath)) {
-      await pool.query(fs.readFileSync(schemaPath, 'utf8'));
+      await directPool.query(fs.readFileSync(schemaPath, 'utf8'));
     }
     if (fs.existsSync(functionsPath)) {
-      await pool.query(fs.readFileSync(functionsPath, 'utf8'));
+      await directPool.query(fs.readFileSync(functionsPath, 'utf8'));
     }
     console.log('✅ PostgreSQL schema and PL/pgSQL functions verified');
 
@@ -238,7 +240,7 @@ const setupDatabase = async () => {
     console.error('❌ Database setup failed:', error.message);
     process.exitCode = 1;
   } finally {
-    await Promise.allSettled([closePool(), closeMongo()]);
+    await Promise.allSettled([directPool.end(), closeMongo()]);
   }
 };
 

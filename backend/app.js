@@ -7,8 +7,8 @@ const http = require('http');
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
-const { connectMongo, closeMongo } = require('./config/mongo');
-const { testConnection, closePool } = require('./config/postgres');
+const { connectMongo, closeMongo, getSafeMongoUri } = require('./config/mongo');
+const { testConnection, closePool, getPostgresLabel } = require('./config/postgres');
 const { initSocket, getAllowedOrigins } = require('./config/socket');
 
 // Load environment variables
@@ -134,8 +134,8 @@ const startServer = async () => {
       console.log(`🔌 Socket.IO enabled (CORS: ${getAllowedOrigins().join(', ')})`);
       console.log(`🌐 Environment: ${process.env.NODE_ENV || 'development'}`);
       console.log(`📡 API URL: http://localhost:${PORT}`);
-      console.log(`🐘 PostgreSQL: ${process.env.PG_HOST || 'localhost'}:${process.env.PG_PORT || 5432}/${process.env.PG_DATABASE || 'agrichain'}`);
-      console.log(`🍃 MongoDB: ${process.env.MONGO_URI?.replace(/:[^:@]*@/, ':****@')}`);
+      console.log(`🐘 PostgreSQL: ${getPostgresLabel()}`);
+      console.log(`🍃 MongoDB: ${getSafeMongoUri()}`);
       console.log('='.repeat(50));
     });
   } catch (error) {
