@@ -15,9 +15,12 @@ CREATE TABLE IF NOT EXISTS users (
     email VARCHAR(255) NOT NULL UNIQUE,
     password VARCHAR(255) NOT NULL,
     name VARCHAR(255) NOT NULL,
-    role VARCHAR(20) NOT NULL CHECK (role IN ('farmer', 'retailer')),
+    role VARCHAR(20) NOT NULL CHECK (role IN ('farmer', 'retailer', 'admin')),
     phone VARCHAR(20),
     address TEXT,
+    is_verified BOOLEAN DEFAULT FALSE,
+    verified_at TIMESTAMP WITH TIME ZONE,
+    verified_by INTEGER REFERENCES users(id),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -38,6 +41,7 @@ CREATE TABLE IF NOT EXISTS products (
     quantity DECIMAL(10, 2) NOT NULL,
     unit VARCHAR(50) DEFAULT 'kg',
     base_price DECIMAL(10, 2) NOT NULL,
+    currency VARCHAR(10) NOT NULL DEFAULT 'INR',
     status VARCHAR(20) DEFAULT 'available' CHECK (status IN ('available', 'sold', 'removed')),
     image_id VARCHAR(255),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -58,6 +62,7 @@ CREATE TABLE IF NOT EXISTS bids (
     retailer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     bid_amount DECIMAL(10, 2) NOT NULL,
     quantity DECIMAL(10, 2) NOT NULL,
+    currency VARCHAR(10) NOT NULL DEFAULT 'INR',
     message TEXT,
     status VARCHAR(20) DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'rejected')),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -81,10 +86,29 @@ CREATE TABLE IF NOT EXISTS orders (
     quantity DECIMAL(10, 2) NOT NULL,
     total_amount DECIMAL(10, 2) NOT NULL,
     escrow_amount DECIMAL(10, 2) NOT NULL,
-    status VARCHAR(20) DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'in_transit', 'delivered', 'completed', 'cancelled')),
-    payment_status VARCHAR(20) DEFAULT 'escrowed' CHECK (payment_status IN ('pending', 'escrowed', 'released', 'refunded')),
+    currency VARCHAR(10) NOT NULL DEFAULT 'INR',
+    status VARCHAR(30) DEFAULT 'ORDER_CREATED' CHECK (status IN (
+        'ORDER_CREATED',
+        'DISPATCHED',
+        'IN_TRANSIT',
+        'OUT_FOR_DELIVERY',
+        'DELIVERED',
+        'COMPLETED',
+        'CANCELLED'
+    )),
+    payment_status VARCHAR(30) DEFAULT 'ESCROW_PENDING' CHECK (payment_status IN (
+        'ESCROW_PENDING',
+        'HELD',
+        'RELEASED',
+        'DISPUTED',
+        'REFUNDED'
+    )),
     delivery_address TEXT,
     tracking_id VARCHAR(255),
+    dispute_status VARCHAR(20) DEFAULT 'none' CHECK (dispute_status IN ('none', 'open', 'resolved_release', 'resolved_refund')),
+    dispute_reason TEXT,
+    disputed_by INTEGER REFERENCES users(id),
+    disputed_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -94,11 +118,59 @@ CREATE INDEX IF NOT EXISTS idx_orders_farmer ON orders(farmer_id);
 CREATE INDEX IF NOT EXISTS idx_orders_retailer ON orders(retailer_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_tracking ON orders(tracking_id);
+CREATE INDEX IF NOT EXISTS idx_orders_dispute_status ON orders(dispute_status);
+
+-- =============================================
+-- ESCROW TRANSACTIONS LEDGER TABLE
+-- =============================================
+CREATE TABLE IF NOT EXISTS escrow_transactions (
+    id SERIAL PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    actor_id INTEGER REFERENCES users(id),
+    action VARCHAR(20) NOT NULL CHECK (action IN ('LOCKED', 'HELD', 'RELEASED', 'DISPUTED', 'REFUNDED')),
+    amount DECIMAL(10, 2) NOT NULL,
+    currency VARCHAR(10) NOT NULL DEFAULT 'INR',
+    previous_status VARCHAR(20),
+    new_status VARCHAR(20) NOT NULL,
+    notes TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_escrow_tx_order ON escrow_transactions(order_id);
+CREATE INDEX IF NOT EXISTS idx_escrow_tx_action ON escrow_transactions(action);
+
+-- =============================================
+-- NOTIFICATIONS TABLE
+-- =============================================
+CREATE TABLE IF NOT EXISTS notifications (
+    id SERIAL PRIMARY KEY,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    role VARCHAR(20) NOT NULL CHECK (role IN ('farmer', 'retailer', 'admin')),
+    type VARCHAR(30) NOT NULL CHECK (type IN (
+        'BID_PLACED',
+        'BID_ACCEPTED',
+        'BID_REJECTED',
+        'ORDER_CREATED',
+        'ESCROW_FUNDED',
+        'DELIVERY_UPDATED',
+        'ESCROW_RELEASED',
+        'DISPUTE_RAISED'
+    )),
+    title VARCHAR(255) NOT NULL,
+    message TEXT NOT NULL,
+    link VARCHAR(255),
+    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON notifications(recipient_id, is_read, created_at DESC);
 
 -- =============================================
 -- CREATE VIEW FOR PRODUCT DETAILS
 -- =============================================
-CREATE OR REPLACE VIEW product_details AS
+DROP VIEW IF EXISTS product_details;
+CREATE VIEW product_details AS
 SELECT 
     p.*,
     u.name as farmer_name,
