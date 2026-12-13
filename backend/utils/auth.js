@@ -1,13 +1,15 @@
 /**
- * Authentication Utilities
- * JWT token generation and verification middleware
+ * Authentication & RBAC Utilities
+ * JWT token generation, verification, role guards, and resource ownership checks
  */
 
 const jwt = require('jsonwebtoken');
+const db = require('../config/postgres');
 require('dotenv').config();
 
 const JWT_SECRET = process.env.JWT_SECRET || 'agrichainsecret_change_this_in_production';
-const JWT_EXPIRES_IN = '7d'; // Token expires in 7 days
+const JWT_EXPIRES_IN = '7d';
+const VALID_ROLES = ['farmer', 'retailer', 'admin'];
 
 /**
  * Generate JWT token for user
@@ -17,7 +19,8 @@ const generateToken = (user) => {
     id: user.id,
     email: user.email,
     role: user.role,
-    name: user.name
+    name: user.name,
+    is_verified: Boolean(user.is_verified)
   };
 
   return jwt.sign(payload, JWT_SECRET, {
@@ -42,9 +45,8 @@ const verifyToken = (token) => {
  */
 const authenticateUser = (req, res, next) => {
   try {
-    // Get token from Authorization header
     const authHeader = req.headers.authorization;
-    
+
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       return res.status(401).json({
         success: false,
@@ -52,20 +54,16 @@ const authenticateUser = (req, res, next) => {
       });
     }
 
-    // Extract token
     const token = authHeader.split(' ')[1];
-    
-    // Verify token
     const decoded = verifyToken(token);
-    
-    if (!decoded) {
+
+    if (!decoded || !VALID_ROLES.includes(decoded.role)) {
       return res.status(401).json({
         success: false,
         message: 'Invalid or expired token.'
       });
     }
 
-    // Attach user info to request
     req.user = decoded;
     next();
   } catch (error) {
@@ -79,9 +77,10 @@ const authenticateUser = (req, res, next) => {
 
 /**
  * Role-based authorization middleware
- * Restricts access to specific user roles
+ * Accepts variadic role names or an array of role names
  */
 const authorizeRole = (...allowedRoles) => {
+  const roles = allowedRoles.flat();
   return (req, res, next) => {
     if (!req.user) {
       return res.status(401).json({
@@ -90,10 +89,10 @@ const authorizeRole = (...allowedRoles) => {
       });
     }
 
-    if (!allowedRoles.includes(req.user.role)) {
+    if (!roles.includes(req.user.role)) {
       return res.status(403).json({
         success: false,
-        message: `Access denied. This action requires ${allowedRoles.join(' or ')} role.`
+        message: `Access denied. This action requires ${roles.join(' or ')} role.`
       });
     }
 
@@ -101,9 +100,66 @@ const authorizeRole = (...allowedRoles) => {
   };
 };
 
+/**
+ * Check whether user owns the resource or holds the admin role
+ */
+const isOwnerOrAdmin = (user, ownerId, allowAdmin = true) => {
+  if (!user) return false;
+  if (allowAdmin && user.role === 'admin') return true;
+  return Number(user.id) === Number(ownerId);
+};
+
+/**
+ * Express middleware verifying that the authenticated user owns the target PostgreSQL row
+ */
+const authorizeOwnership = ({
+  table,
+  ownerColumn = 'farmer_id',
+  idParam = 'id',
+  resourceName = 'Resource',
+  allowAdmin = true
+}) => {
+  return async (req, res, next) => {
+    try {
+      const resourceId = req.params[idParam];
+      const { rows } = await db.query(
+        `SELECT * FROM ${table} WHERE id = $1`,
+        [resourceId]
+      );
+
+      if (rows.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: `${resourceName} not found.`
+        });
+      }
+
+      const resource = rows[0];
+      if (!isOwnerOrAdmin(req.user, resource[ownerColumn], allowAdmin)) {
+        return res.status(403).json({
+          success: false,
+          message: `Access denied. You do not own this ${resourceName.toLowerCase()}.`
+        });
+      }
+
+      req.resource = resource;
+      next();
+    } catch (error) {
+      return res.status(500).json({
+        success: false,
+        message: `Error verifying ${resourceName.toLowerCase()} ownership.`,
+        error: error.message
+      });
+    }
+  };
+};
+
 module.exports = {
+  VALID_ROLES,
   generateToken,
   verifyToken,
   authenticateUser,
-  authorizeRole
+  authorizeRole,
+  isOwnerOrAdmin,
+  authorizeOwnership
 };

@@ -14,7 +14,7 @@ const {
   getProductImage,
   getFarmerProducts
 } = require('../controllers/productController');
-const { authenticateUser, authorizeRole } = require('../utils/auth');
+const { authenticateUser, authorizeRole, authorizeOwnership } = require('../utils/auth');
 
 // Configure multer for file upload (memory storage)
 const upload = multer({
@@ -72,13 +72,25 @@ router.post('/', authenticateUser, authorizeRole('farmer'), upload.single('image
  * @desc    Update product
  * @access  Private (Farmer only, own products)
  */
-router.put('/:id', authenticateUser, authorizeRole('farmer'), updateProduct);
+router.put(
+  '/:id',
+  authenticateUser,
+  authorizeRole('farmer'),
+  authorizeOwnership({ table: 'products', ownerColumn: 'farmer_id', idParam: 'id', resourceName: 'Product', allowAdmin: false }),
+  updateProduct
+);
 
 /**
  * @route   DELETE /api/products/:id
  * @desc    Delete product
  * @access  Private (Farmer only, own products)
  */
-router.delete('/:id', authenticateUser, authorizeRole('farmer'), deleteProduct);
+router.delete(
+  '/:id',
+  authenticateUser,
+  authorizeRole('farmer'),
+  authorizeOwnership({ table: 'products', ownerColumn: 'farmer_id', idParam: 'id', resourceName: 'Product', allowAdmin: false }),
+  deleteProduct
+);
 
 module.exports = router;

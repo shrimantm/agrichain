@@ -1,11 +1,11 @@
 /**
  * Authentication Controller
- * Handles user registration and login
+ * Handles user registration and login using PostgreSQL
  */
 
 const bcrypt = require('bcryptjs');
-const { supabase } = require('../config/supabase');
-const { generateToken } = require('../utils/auth');
+const db = require('../config/postgres');
+const { generateToken, VALID_ROLES } = require('../utils/auth');
 
 /**
  * Register new user
@@ -24,10 +24,22 @@ const signup = async (req, res) => {
     }
 
     // Validate role
-    if (!['farmer', 'retailer'].includes(role)) {
+    if (!VALID_ROLES.includes(role)) {
       return res.status(400).json({
         success: false,
-        message: 'Role must be either farmer or retailer.'
+        message: `Role must be one of: ${VALID_ROLES.join(', ')}.`
+      });
+    }
+
+    // Optional secret gate for admin registration if configured in environment
+    if (
+      role === 'admin' &&
+      process.env.ADMIN_SIGNUP_SECRET &&
+      req.body.admin_secret !== process.env.ADMIN_SIGNUP_SECRET
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid admin registration secret.'
       });
     }
 
@@ -49,13 +61,12 @@ const signup = async (req, res) => {
     }
 
     // Check if user already exists
-    const { data: existingUsers, error: checkError } = await supabase
-      .from('users')
-      .select('id')
-      .eq('email', email)
-      .maybeSingle(); // Use maybeSingle instead of single to avoid error when no user found
+    const existingResult = await db.query(
+      'SELECT id FROM users WHERE email = $1',
+      [email]
+    );
 
-    if (existingUsers) {
+    if (existingResult.rows.length > 0) {
       return res.status(409).json({
         success: false,
         message: 'User with this email already exists.'
@@ -67,24 +78,14 @@ const signup = async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     // Create user
-    const { data: newUser, error: insertError } = await supabase
-      .from('users')
-      .insert([{
-        email,
-        password: hashedPassword,
-        name,
-        role,
-        phone: phone || null,
-        address: address || null
-      }])
-      .select('id, email, name, role, phone, address, created_at')
-      .single();
+    const insertResult = await db.query(
+      `INSERT INTO users (email, password, name, role, phone, address)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, email, name, role, phone, address, is_verified, created_at`,
+      [email, hashedPassword, name, role, phone || null, address || null]
+    );
 
-    if (insertError) {
-      throw insertError;
-    }
-
-    // Generate token
+    const newUser = insertResult.rows[0];
     const token = generateToken(newUser);
 
     res.status(201).json({
@@ -122,13 +123,13 @@ const login = async (req, res) => {
     }
 
     // Find user by email
-    const { data: user, error } = await supabase
-      .from('users')
-      .select('id, email, password, name, role, phone, address')
-      .eq('email', email)
-      .maybeSingle(); // Use maybeSingle instead of single
+    const { rows } = await db.query(
+      'SELECT id, email, password, name, role, phone, address, is_verified FROM users WHERE email = $1',
+      [email]
+    );
 
-    if (error || !user) {
+    const user = rows[0];
+    if (!user) {
       return res.status(401).json({
         success: false,
         message: 'Invalid email or password.'
@@ -177,14 +178,13 @@ const getProfile = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    // Get user details
-    const { data: user, error: userError } = await supabase
-      .from('users')
-      .select('id, email, name, role, phone, address, created_at')
-      .eq('id', userId)
-      .single();
+    const { rows } = await db.query(
+      'SELECT id, email, name, role, phone, address, is_verified, verified_at, created_at FROM users WHERE id = $1',
+      [userId]
+    );
 
-    if (userError || !user) {
+    const user = rows[0];
+    if (!user) {
       return res.status(404).json({
         success: false,
         message: 'User not found.'
@@ -214,35 +214,50 @@ const updateProfile = async (req, res) => {
     const userId = req.user.id;
     const { name, phone, address } = req.body;
 
-    // Build update data object
-    const updateData = {};
-    if (name) updateData.name = name;
-    if (phone) updateData.phone = phone;
-    if (address) updateData.address = address;
+    const fields = [];
+    const values = [];
+    let paramIndex = 1;
 
-    if (Object.keys(updateData).length === 0) {
+    if (name !== undefined && name !== '') {
+      fields.push(`name = $${paramIndex++}`);
+      values.push(name);
+    }
+    if (phone !== undefined && phone !== '') {
+      fields.push(`phone = $${paramIndex++}`);
+      values.push(phone);
+    }
+    if (address !== undefined && address !== '') {
+      fields.push(`address = $${paramIndex++}`);
+      values.push(address);
+    }
+
+    if (fields.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'No fields to update.'
       });
     }
 
-    // Update user
-    const { data: updatedUser, error: updateError } = await supabase
-      .from('users')
-      .update(updateData)
-      .eq('id', userId)
-      .select('id, email, name, role, phone, address')
-      .single();
+    values.push(userId);
+    const { rows } = await db.query(
+      `UPDATE users
+       SET ${fields.join(', ')}, updated_at = NOW()
+       WHERE id = $${paramIndex}
+       RETURNING id, email, name, role, phone, address, is_verified`,
+      values
+    );
 
-    if (updateError) {
-      throw updateError;
+    if (rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.'
+      });
     }
 
     res.status(200).json({
       success: true,
       message: 'Profile updated successfully.',
-      data: updatedUser
+      data: rows[0]
     });
   } catch (error) {
     console.error('Update profile error:', error);
