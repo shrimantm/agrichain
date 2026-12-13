@@ -13,7 +13,7 @@ RUN npm install --production
 COPY backend/ .
 
 # Expose port
-EXPOSE 3000
+EXPOSE 5000
 
 # Start application
 CMD ["node", "app.js"]

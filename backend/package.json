@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node app.js",
     "dev": "nodemon app.js",
-    "setup-db": "node scripts/setup-supabase.js",
+    "setup-db": "node scripts/setup-database.js",
     "check-tables": "node scripts/check-supabase-tables.js",
     "test-supabase": "node scripts/test-supabase.js",
     "setup-mysql": "node scripts/setup-database.js",
@@ -22,14 +22,15 @@
   "author": "Agrichain Team",
   "license": "MIT",
   "dependencies": {
-    "express": "^4.18.2",
-    "@supabase/supabase-js": "^2.38.5",
-    "mongodb": "^6.3.0",
-    "jsonwebtoken": "^9.0.2",
     "bcryptjs": "^2.4.3",
-    "dotenv": "^16.3.1",
     "cors": "^2.8.5",
-    "multer": "^1.4.4"
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongodb": "^6.3.0",
+    "multer": "^1.4.4",
+    "pg": "^8.23.1",
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "nodemon": "^3.0.2"
