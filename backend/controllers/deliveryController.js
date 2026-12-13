@@ -1,23 +1,39 @@
 /**
  * Delivery Controller
- * Handles delivery tracking using MongoDB
+ * Handles delivery tracking and reviews synchronized between PostgreSQL and MongoDB
  */
 
 const { getDB } = require('../config/mongo');
-const { supabase } = require('../config/supabase');
+const db = require('../config/postgres');
+const { emitToOrder } = require('../config/socket');
+const { createNotification } = require('../utils/notifications');
 
 /**
- * Get delivery logs for an order
+ * Map free-form or structured delivery status text to PostgreSQL orders.status
+ */
+const mapDeliveryStatusToOrderStatus = (statusText) => {
+  if (!statusText) return null;
+  const normalized = statusText.toLowerCase().trim();
+  if (normalized === 'delivered' || normalized.includes('delivered')) return 'DELIVERED';
+  if (normalized === 'out_for_delivery' || normalized.includes('out for delivery')) return 'OUT_FOR_DELIVERY';
+  if (normalized === 'dispatched' || normalized.includes('dispatch') || normalized.includes('picked')) return 'DISPATCHED';
+  if (normalized === 'in_transit' || normalized.includes('transit') || normalized.includes('shipped')) return 'IN_TRANSIT';
+  if (normalized.includes('cancel')) return 'CANCELLED';
+  return null;
+};
+
+/**
+ * Get delivery logs and relational status for an order
  * GET /api/delivery/:orderId
  */
 const getDeliveryLogs = async (req, res) => {
   try {
     const { orderId } = req.params;
     const userId = req.user.id;
+    const userRole = req.user.role;
 
-    // Verify user has access to this order
-    const [orders] = await db.query(
-      'SELECT farmer_id, retailer_id FROM orders WHERE id = ?',
+    const { rows: orders } = await db.query(
+      'SELECT farmer_id, retailer_id, status AS order_status, payment_status AS escrow_status, tracking_id FROM orders WHERE id = $1',
       [orderId]
     );
 
@@ -30,23 +46,25 @@ const getDeliveryLogs = async (req, res) => {
 
     const order = orders[0];
 
-    if (order.farmer_id !== userId && order.retailer_id !== userId) {
+    if (userRole !== 'admin' && Number(order.farmer_id) !== Number(userId) && Number(order.retailer_id) !== Number(userId)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied.'
       });
     }
 
-    // Get delivery logs from MongoDB
     const mongodb = getDB();
     const deliveryLogs = await mongodb
       .collection('delivery_logs')
-      .find({ orderId: parseInt(orderId) })
+      .find({ orderId: parseInt(orderId, 10) })
       .sort({ timestamp: 1 })
       .toArray();
 
     res.status(200).json({
       success: true,
+      orderStatus: order.order_status,
+      escrowStatus: order.escrow_status,
+      trackingId: order.tracking_id,
       count: deliveryLogs.length,
       data: deliveryLogs
     });
@@ -61,15 +79,14 @@ const getDeliveryLogs = async (req, res) => {
 };
 
 /**
- * Add delivery update
+ * Add delivery update (Ordering Farmer only; requires HELD escrow)
  * POST /api/delivery
  */
 const addDeliveryLog = async (req, res) => {
   try {
-    const { orderId, status, location, notes } = req.body;
+    const { orderId, status, location, notes, vehicle_number, tracking_note } = req.body;
     const userId = req.user.id;
 
-    // Validate required fields
     if (!orderId || !status || !location) {
       return res.status(400).json({
         success: false,
@@ -77,9 +94,8 @@ const addDeliveryLog = async (req, res) => {
       });
     }
 
-    // Verify order exists and user is farmer
-    const [orders] = await db.query(
-      'SELECT farmer_id, retailer_id FROM orders WHERE id = ?',
+    const { rows: orders } = await db.query(
+      'SELECT farmer_id, retailer_id, status AS order_status, payment_status FROM orders WHERE id = $1',
       [orderId]
     );
 
@@ -92,21 +108,56 @@ const addDeliveryLog = async (req, res) => {
 
     const order = orders[0];
 
-    // Only farmer can add delivery updates
-    if (order.farmer_id !== userId) {
+    if (Number(order.farmer_id) !== Number(userId)) {
       return res.status(403).json({
         success: false,
-        message: 'Only the farmer can add delivery updates.'
+        message: 'Only the owning farmer can add delivery updates.'
       });
     }
 
-    // Create delivery log in MongoDB
+    if (order.payment_status === 'ESCROW_PENDING') {
+      return res.status(400).json({
+        success: false,
+        message: 'Escrow must be funded by the retailer before dispatching.'
+      });
+    }
+
+    if (order.payment_status === 'DISPUTED') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot update delivery while order is DISPUTED.'
+      });
+    }
+
+    if (['COMPLETED', 'CANCELLED'].includes(order.order_status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Order is already ${order.order_status}.`
+      });
+    }
+
+    // Synchronize relational order status in PostgreSQL
+    let syncedOrderStatus = order.order_status;
+    const targetOrderStatus = mapDeliveryStatusToOrderStatus(status);
+    if (targetOrderStatus && order.order_status !== targetOrderStatus) {
+      const { rows: fnRows } = await db.query(
+        'SELECT * FROM update_order_status($1, $2)',
+        [parseInt(orderId, 10), targetOrderStatus]
+      );
+      if (fnRows[0]?.update_order_status?.success) {
+        syncedOrderStatus = targetOrderStatus;
+      }
+    }
+
     const mongodb = getDB();
     const deliveryLog = {
-      orderId: parseInt(orderId),
+      orderId: parseInt(orderId, 10),
       status,
       location,
-      notes: notes || '',
+      notes: notes || tracking_note || '',
+      vehicle_number: vehicle_number || '',
+      tracking_note: tracking_note || '',
+      orderStatus: syncedOrderStatus,
       timestamp: new Date(),
       updatedBy: userId
     };
@@ -117,9 +168,26 @@ const addDeliveryLog = async (req, res) => {
 
     deliveryLog._id = result.insertedId;
 
+    emitToOrder(orderId, 'delivery:updated', {
+      orderId: Number(orderId),
+      orderStatus: syncedOrderStatus,
+      log: deliveryLog
+    });
+
+    await createNotification({
+      recipientId: order.retailer_id,
+      senderId: userId,
+      role: 'retailer',
+      type: 'DELIVERY_UPDATED',
+      title: 'Delivery Update',
+      message: `Order #${orderId} status updated to ${status}`,
+      link: `/delivery/${orderId}`
+    });
+
     res.status(201).json({
       success: true,
       message: 'Delivery log added successfully.',
+      orderStatus: syncedOrderStatus,
       data: deliveryLog
     });
   } catch (error) {
@@ -133,18 +201,17 @@ const addDeliveryLog = async (req, res) => {
 };
 
 /**
- * Mark delivery as complete
+ * Mark delivery as complete (Ordering Farmer only; requires HELD escrow)
  * PUT /api/delivery/:orderId/complete
  */
 const markDeliveryComplete = async (req, res) => {
   try {
     const { orderId } = req.params;
     const userId = req.user.id;
-    const { location, notes } = req.body;
+    const { location, notes, vehicle_number } = req.body || {};
 
-    // Verify order exists and user is farmer
-    const [orders] = await db.query(
-      'SELECT farmer_id, order_status FROM orders WHERE id = ?',
+    const { rows: orders } = await db.query(
+      'SELECT farmer_id, retailer_id, status AS order_status, payment_status FROM orders WHERE id = $1',
       [orderId]
     );
 
@@ -157,36 +224,69 @@ const markDeliveryComplete = async (req, res) => {
 
     const order = orders[0];
 
-    if (order.farmer_id !== userId) {
+    if (Number(order.farmer_id) !== Number(userId)) {
       return res.status(403).json({
         success: false,
-        message: 'Only the farmer can mark delivery as complete.'
+        message: 'Only the owning farmer can mark delivery as complete.'
       });
     }
 
-    // Add final delivery log in MongoDB
+    if (order.payment_status !== 'HELD') {
+      return res.status(400).json({
+        success: false,
+        message: 'Escrow must be HELD before marking delivery complete.'
+      });
+    }
+
+    const { rows: fnRows } = await db.query(
+      'SELECT * FROM update_order_status($1, $2)',
+      [parseInt(orderId, 10), 'DELIVERED']
+    );
+
+    const fnResult = fnRows[0]?.update_order_status;
+    if (!fnResult || !fnResult.success) {
+      return res.status(400).json({
+        success: false,
+        message: fnResult?.message || 'Error updating order status.'
+      });
+    }
+
     const mongodb = getDB();
     const finalLog = {
-      orderId: parseInt(orderId),
+      orderId: parseInt(orderId, 10),
       status: 'Delivered',
       location: location || 'Destination',
       notes: notes || 'Delivery completed successfully',
+      vehicle_number: vehicle_number || '',
+      orderStatus: 'DELIVERED',
       timestamp: new Date(),
       updatedBy: userId,
       isComplete: true
     };
 
-    await mongodb.collection('delivery_logs').insertOne(finalLog);
+    const insertRes = await mongodb.collection('delivery_logs').insertOne(finalLog);
+    finalLog._id = insertRes.insertedId;
 
-    // Update order status in MySQL
-    await db.query(
-      'UPDATE orders SET order_status = "delivered", updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      [orderId]
-    );
+    emitToOrder(orderId, 'delivery:updated', {
+      orderId: Number(orderId),
+      orderStatus: 'DELIVERED',
+      log: finalLog
+    });
+
+    await createNotification({
+      recipientId: order.retailer_id,
+      senderId: userId,
+      role: 'retailer',
+      type: 'DELIVERY_UPDATED',
+      title: 'Order Delivered',
+      message: `Order #${orderId} status updated to Delivered`,
+      link: `/delivery/${orderId}`
+    });
 
     res.status(200).json({
       success: true,
       message: 'Delivery marked as complete.',
+      orderStatus: 'DELIVERED',
       data: finalLog
     });
   } catch (error) {
@@ -207,10 +307,10 @@ const getDeliveryTimeline = async (req, res) => {
   try {
     const { orderId } = req.params;
     const userId = req.user.id;
+    const userRole = req.user.role;
 
-    // Verify user has access to this order
-    const [orders] = await db.query(
-      'SELECT farmer_id, retailer_id, order_status, created_at FROM orders WHERE id = ?',
+    const { rows: orders } = await db.query(
+      'SELECT farmer_id, retailer_id, status AS order_status, payment_status AS escrow_status, tracking_id, created_at FROM orders WHERE id = $1',
       [orderId]
     );
 
@@ -223,40 +323,41 @@ const getDeliveryTimeline = async (req, res) => {
 
     const order = orders[0];
 
-    if (order.farmer_id !== userId && order.retailer_id !== userId) {
+    if (userRole !== 'admin' && Number(order.farmer_id) !== Number(userId) && Number(order.retailer_id) !== Number(userId)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied.'
       });
     }
 
-    // Get delivery logs from MongoDB
     const mongodb = getDB();
     const deliveryLogs = await mongodb
       .collection('delivery_logs')
-      .find({ orderId: parseInt(orderId) })
+      .find({ orderId: parseInt(orderId, 10) })
       .sort({ timestamp: 1 })
       .toArray();
 
-    // Create timeline
     const timeline = [
       {
         status: 'Order Created',
         timestamp: order.created_at,
-        location: 'System',
-        notes: 'Order has been placed'
+        location: 'AgriChain Marketplace',
+        notes: 'Bid accepted and order initialized'
       },
       ...deliveryLogs.map(log => ({
         status: log.status,
         timestamp: log.timestamp,
         location: log.location,
-        notes: log.notes
+        notes: log.notes,
+        vehicle_number: log.vehicle_number || ''
       }))
     ];
 
     res.status(200).json({
       success: true,
       orderStatus: order.order_status,
+      escrowStatus: order.escrow_status,
+      trackingId: order.tracking_id,
       timeline
     });
   } catch (error) {
@@ -270,7 +371,7 @@ const getDeliveryTimeline = async (req, res) => {
 };
 
 /**
- * Add review after delivery (MongoDB)
+ * Add review after order completion (Ordering Retailer only; requires COMPLETED order)
  * POST /api/delivery/review
  */
 const addReview = async (req, res) => {
@@ -278,7 +379,6 @@ const addReview = async (req, res) => {
     const { orderId, rating, comment } = req.body;
     const userId = req.user.id;
 
-    // Validate required fields
     if (!orderId || !rating) {
       return res.status(400).json({
         success: false,
@@ -286,7 +386,6 @@ const addReview = async (req, res) => {
       });
     }
 
-    // Validate rating
     if (rating < 1 || rating > 5) {
       return res.status(400).json({
         success: false,
@@ -294,9 +393,8 @@ const addReview = async (req, res) => {
       });
     }
 
-    // Verify order exists and is delivered
-    const [orders] = await db.query(
-      'SELECT retailer_id, order_status FROM orders WHERE id = ?',
+    const { rows: orders } = await db.query(
+      'SELECT retailer_id, farmer_id, product_id, status AS order_status FROM orders WHERE id = $1',
       [orderId]
     );
 
@@ -309,27 +407,24 @@ const addReview = async (req, res) => {
 
     const order = orders[0];
 
-    // Only retailer can add review
-    if (order.retailer_id !== userId) {
+    if (Number(order.retailer_id) !== Number(userId)) {
       return res.status(403).json({
         success: false,
-        message: 'Only the retailer can add a review.'
+        message: 'Only the ordering retailer can submit a review.'
       });
     }
 
-    // Check if order is delivered
-    if (order.order_status !== 'delivered') {
+    if (order.order_status !== 'COMPLETED') {
       return res.status(400).json({
         success: false,
-        message: 'Can only review delivered orders.'
+        message: 'Can only review completed orders after escrow release.'
       });
     }
 
-    // Check if review already exists
     const mongodb = getDB();
     const existingReview = await mongodb
       .collection('reviews')
-      .findOne({ orderId: parseInt(orderId), userId });
+      .findOne({ orderId: parseInt(orderId, 10), userId });
 
     if (existingReview) {
       return res.status(409).json({
@@ -338,11 +433,12 @@ const addReview = async (req, res) => {
       });
     }
 
-    // Create review in MongoDB
     const review = {
-      orderId: parseInt(orderId),
+      orderId: parseInt(orderId, 10),
+      farmerId: order.farmer_id,
+      productId: order.product_id,
       userId,
-      rating: parseInt(rating),
+      rating: parseInt(rating, 10),
       comment: comment || '',
       created_at: new Date()
     };
@@ -373,9 +469,8 @@ const getFarmerReviews = async (req, res) => {
   try {
     const { farmerId } = req.params;
 
-    // Get all orders for farmer
-    const [orders] = await db.query(
-      'SELECT id FROM orders WHERE farmer_id = ?',
+    const { rows: orders } = await db.query(
+      'SELECT id FROM orders WHERE farmer_id = $1',
       [farmerId]
     );
 
@@ -385,11 +480,11 @@ const getFarmerReviews = async (req, res) => {
       return res.status(200).json({
         success: true,
         count: 0,
+        averageRating: '0.0',
         data: []
       });
     }
 
-    // Get reviews from MongoDB
     const mongodb = getDB();
     const reviews = await mongodb
       .collection('reviews')
@@ -397,7 +492,6 @@ const getFarmerReviews = async (req, res) => {
       .sort({ created_at: -1 })
       .toArray();
 
-    // Calculate average rating
     const avgRating = reviews.length > 0
       ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length
       : 0;
@@ -420,8 +514,11 @@ const getFarmerReviews = async (req, res) => {
 
 module.exports = {
   getDeliveryLogs,
+  getDeliveryStatus: getDeliveryLogs,
   addDeliveryLog,
+  addDeliveryUpdate: addDeliveryLog,
   markDeliveryComplete,
+  completeDelivery: markDeliveryComplete,
   getDeliveryTimeline,
   addReview,
   getFarmerReviews

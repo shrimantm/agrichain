@@ -7,8 +7,10 @@ const router = express.Router();
 const {
   getAllOrders,
   getOrderById,
+  fundEscrow,
   releaseEscrow,
   refundEscrow,
+  fileDispute,
   updateOrderStatus,
   getOrderStats
 } = require('../controllers/orderController');
@@ -36,18 +38,36 @@ router.get('/stats', authenticateUser, getOrderStats);
 router.get('/:id', authenticateUser, getOrderById);
 
 /**
- * @route   POST /api/orders/release-escrow/:orderId
- * @desc    Release escrow payment (calls stored procedure)
- * @access  Private (Farmer only)
+ * @route   POST /api/orders/:orderId/fund-escrow
+ * @desc    Fund/lock escrow for a pending order
+ * @access  Private (Retailer only, owning buyer)
  */
-router.post('/release-escrow/:orderId', authenticateUser, authorizeRole('farmer'), releaseEscrow);
+router.post('/:orderId/fund-escrow', authenticateUser, authorizeRole('retailer'), fundEscrow);
 
 /**
- * @route   POST /api/orders/refund-escrow/:orderId
- * @desc    Refund escrow payment (calls stored procedure)
- * @access  Private (Farmer only)
+ * @route   POST /api/orders/:orderId/dispute
+ * @desc    File a dispute on an escrowed order
+ * @access  Private (Retailer only, owning buyer)
  */
-router.post('/refund-escrow/:orderId', authenticateUser, authorizeRole('farmer'), refundEscrow);
+router.post('/:orderId/dispute', authenticateUser, authorizeRole('retailer'), fileDispute);
+
+/**
+ * @route   POST /api/orders/:orderId/release-escrow
+ * @alias   POST /api/orders/release-escrow/:orderId
+ * @desc    Release escrow payment to farmer upon buyer/admin confirmation
+ * @access  Private (Retailer or Admin)
+ */
+router.post('/:orderId/release-escrow', authenticateUser, authorizeRole('retailer', 'admin'), releaseEscrow);
+router.post('/release-escrow/:orderId', authenticateUser, authorizeRole('retailer', 'admin'), releaseEscrow);
+
+/**
+ * @route   POST /api/orders/:orderId/refund-escrow
+ * @alias   POST /api/orders/refund-escrow/:orderId
+ * @desc    Refund escrow payment to retailer on cancellation/dispute
+ * @access  Private (Farmer, Retailer, or Admin)
+ */
+router.post('/:orderId/refund-escrow', authenticateUser, authorizeRole('farmer', 'retailer', 'admin'), refundEscrow);
+router.post('/refund-escrow/:orderId', authenticateUser, authorizeRole('farmer', 'retailer', 'admin'), refundEscrow);
 
 /**
  * @route   PUT /api/orders/:orderId/status

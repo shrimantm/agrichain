@@ -1,21 +1,25 @@
 /**
  * Order Controller
- * Handles order operations and escrow management
+ * Handles post-acceptance order lifecycle, escrow state machine, and disputes
  */
 
-const { supabase } = require('../config/supabase');
+const db = require('../config/postgres');
+const { isOwnerOrAdmin } = require('../utils/auth');
+const { emitToOrder } = require('../config/socket');
+const { createNotification, formatINR } = require('../utils/notifications');
 
-// Temporary database adapter for MySQL calls (TODO: Convert to Supabase)
-const db = {
-  query: async (query, params) => {
-    console.warn('Legacy MySQL query detected:', query);
-    console.warn('TODO: Convert to Supabase. Returning empty result for now.');
-    return [[]]; // Return empty result to prevent crashes
-  }
-};
+const VALID_ORDER_STATUSES = [
+  'ORDER_CREATED',
+  'DISPATCHED',
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+  'COMPLETED',
+  'CANCELLED'
+];
 
 /**
- * Get all orders for current user
+ * Get all orders for current user (or all orders for admin)
  * GET /api/orders
  */
 const getAllOrders = async (req, res) => {
@@ -23,69 +27,57 @@ const getAllOrders = async (req, res) => {
     const userId = req.user.id;
     const userRole = req.user.role;
 
-    let ordersQuery;
-    if (userRole === 'farmer') {
-      ordersQuery = supabase
-        .from('orders')
-        .select(`
-          *,
-          bid:bids!bid_id(*),
-          product:products!product_id(*),
-          retailer:users!retailer_id(name, email, phone)
-        `)
-        .eq('farmer_id', userId)
-        .order('created_at', { ascending: false });
-    } else {
-      ordersQuery = supabase
-        .from('orders')
-        .select(`
-          *,
-          bid:bids!bid_id(*),
-          product:products!product_id(*),
-          farmer:users!farmer_id(name, email, phone)
-        `)
-        .eq('retailer_id', userId)
-        .order('created_at', { ascending: false });
-    }
+    const whereClause =
+      userRole === 'admin'
+        ? ''
+        : userRole === 'farmer'
+          ? 'WHERE o.farmer_id = $1'
+          : 'WHERE o.retailer_id = $1';
+    const params = userRole === 'admin' ? [] : [userId];
 
-    const { data: orders, error } = await ordersQuery;
-
-    if (error) {
-      throw error;
-    }
-
-    // Debug logging
-    console.log('🔍 getAllOrders - Raw orders from Supabase:', JSON.stringify(orders, null, 2));
-    console.log('🔍 getAllOrders - Orders count:', orders?.length || 0);
-    console.log('🔍 getAllOrders - User role:', userRole);
-    console.log('🔍 getAllOrders - User ID:', userId);
-
-    // Transform the data to match frontend expectations
-    const transformedOrders = orders?.map(order => ({
-      id: order.id,
-      product_id: order.product_id,
-      farmer_id: order.farmer_id,
-      retailer_id: order.retailer_id,
-      bid_id: order.bid_id,
-      amount: order.total_amount, // Use total_amount from schema
-      quantity: order.quantity,
-      order_status: order.status, // Map 'status' to 'order_status' for frontend
-      escrow_status: order.payment_status, // Map 'payment_status' to 'escrow_status' for frontend
-      created_at: order.created_at,
-      // Add flattened data for easier frontend access
-      product_name: order.product?.name || 'Unknown Product',
-      farmer_name: order.farmer?.name || 'Unknown Farmer',
-      farmer_phone: order.farmer?.phone || 'N/A',
-      retailer_name: order.retailer?.name || 'Unknown Retailer',
-      retailer_phone: order.retailer?.phone || 'N/A'
-    })) || [];
-
-    console.log('🔍 getAllOrders - Transformed orders:', JSON.stringify(transformedOrders, null, 2));
+    const { rows } = await db.query(
+      `SELECT
+        o.id,
+        o.product_id,
+        o.farmer_id,
+        o.retailer_id,
+        o.bid_id,
+        o.total_amount AS amount,
+        o.total_amount,
+        o.escrow_amount,
+        COALESCE(o.currency, 'INR') AS currency,
+        o.quantity,
+        o.status AS order_status,
+        o.payment_status AS escrow_status,
+        o.delivery_address,
+        o.tracking_id,
+        o.dispute_status,
+        o.dispute_reason,
+        o.disputed_by,
+        o.disputed_at,
+        o.created_at,
+        o.updated_at,
+        COALESCE(p.name, 'Unknown Product') AS product_name,
+        p.unit AS product_unit,
+        p.image_id,
+        COALESCE(f.name, 'Unknown Farmer') AS farmer_name,
+        COALESCE(f.phone, 'N/A') AS farmer_phone,
+        COALESCE(r.name, 'Unknown Retailer') AS retailer_name,
+        COALESCE(r.phone, 'N/A') AS retailer_phone,
+        r.address AS retailer_address
+      FROM orders o
+      JOIN products p ON o.product_id = p.id
+      JOIN users f ON o.farmer_id = f.id
+      JOIN users r ON o.retailer_id = r.id
+      ${whereClause}
+      ORDER BY o.created_at DESC`,
+      params
+    );
 
     res.status(200).json({
       success: true,
-      count: transformedOrders?.length || 0,
-      data: transformedOrders
+      count: rows.length,
+      data: rows
     });
   } catch (error) {
     console.error('Get orders error:', error);
@@ -98,29 +90,79 @@ const getAllOrders = async (req, res) => {
 };
 
 /**
- * Get single order details
+ * Get single order details (including escrow ledger entries)
  * GET /api/orders/:id
  */
 const getOrderById = async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
+    const userRole = req.user.role;
 
-    const [orders] = await db.query(
-      'SELECT * FROM order_details WHERE id = ? AND (farmer_id = ? OR retailer_id = ?)',
-      [id, userId, userId]
+    const accessFilter =
+      userRole === 'admin' ? 'o.id = $1' : 'o.id = $1 AND (o.farmer_id = $2 OR o.retailer_id = $2)';
+    const params = userRole === 'admin' ? [id] : [id, userId];
+
+    const { rows } = await db.query(
+      `SELECT
+        o.id,
+        o.product_id,
+        o.farmer_id,
+        o.retailer_id,
+        o.bid_id,
+        o.total_amount AS amount,
+        o.total_amount,
+        o.escrow_amount,
+        COALESCE(o.currency, 'INR') AS currency,
+        o.quantity,
+        o.status AS order_status,
+        o.payment_status AS escrow_status,
+        o.delivery_address,
+        o.tracking_id,
+        o.dispute_status,
+        o.dispute_reason,
+        o.disputed_by,
+        o.disputed_at,
+        o.created_at,
+        o.updated_at,
+        COALESCE(p.name, 'Unknown Product') AS product_name,
+        p.unit AS product_unit,
+        p.image_id,
+        COALESCE(f.name, 'Unknown Farmer') AS farmer_name,
+        COALESCE(f.phone, 'N/A') AS farmer_phone,
+        COALESCE(r.name, 'Unknown Retailer') AS retailer_name,
+        COALESCE(r.phone, 'N/A') AS retailer_phone,
+        r.address AS retailer_address
+      FROM orders o
+      JOIN products p ON o.product_id = p.id
+      JOIN users f ON o.farmer_id = f.id
+      JOIN users r ON o.retailer_id = r.id
+      WHERE ${accessFilter}`,
+      params
     );
 
-    if (orders.length === 0) {
+    if (rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Order not found or access denied.'
       });
     }
 
+    const ledgerRes = await db.query(
+      `SELECT et.*, u.name AS actor_name, u.role AS actor_role
+       FROM escrow_transactions et
+       LEFT JOIN users u ON et.actor_id = u.id
+       WHERE et.order_id = $1
+       ORDER BY et.created_at ASC`,
+      [id]
+    );
+
     res.status(200).json({
       success: true,
-      data: orders[0]
+      data: {
+        ...rows[0],
+        escrow_transactions: ledgerRes.rows
+      }
     });
   } catch (error) {
     console.error('Get order error:', error);
@@ -133,198 +175,490 @@ const getOrderById = async (req, res) => {
 };
 
 /**
- * Release escrow (Farmer only) - Calls MySQL stored procedure
- * POST /api/orders/release-escrow/:orderId
+ * Fund/lock escrow for an ORDER_CREATED / ESCROW_PENDING order (Ordering Retailer only)
+ * POST /api/orders/:orderId/fund-escrow
  */
-const releaseEscrow = async (req, res) => {
+const fundEscrow = async (req, res) => {
+  const client = await db.getClient();
   try {
     const { orderId } = req.params;
-    const farmerId = req.user.id;
+    const userId = req.user.id;
+    const paymentMethod = req.body?.payment_method || 'UPI';
 
-    // Verify order exists and belongs to farmer
-    const [orders] = await db.query(
-      'SELECT farmer_id, escrow_status, order_status FROM orders WHERE id = ?',
+    await client.query('BEGIN');
+
+    const { rows } = await client.query(
+      'SELECT id, farmer_id, retailer_id, escrow_amount, status, payment_status FROM orders WHERE id = $1 FOR UPDATE',
       [orderId]
     );
 
-    if (orders.length === 0) {
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
         success: false,
         message: 'Order not found.'
       });
     }
 
-    const order = orders[0];
-
-    if (order.farmer_id !== farmerId) {
+    const order = rows[0];
+    if (Number(order.retailer_id) !== Number(userId)) {
+      await client.query('ROLLBACK');
       return res.status(403).json({
         success: false,
-        message: 'You can only release escrow for your own orders.'
+        message: 'Only the ordering buyer can fund escrow for this order.'
       });
     }
 
-    if (order.escrow_status !== 'held') {
+    if (order.payment_status === 'HELD') {
+      await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
-        message: 'Escrow is not in held status.'
+        message: 'Escrow is already funded and held.'
       });
     }
 
-    // Call stored procedure release_escrow
-    const [result] = await db.query('CALL release_escrow(?)', [orderId]);
+    if (order.payment_status !== 'ESCROW_PENDING') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: `Cannot fund escrow in ${order.payment_status} status.`
+      });
+    }
 
-    // Result contains the escrow release details
-    const escrowInfo = result[0][0];
+    await client.query(
+      "UPDATE orders SET payment_status = 'HELD', updated_at = NOW() WHERE id = $1",
+      [orderId]
+    );
+
+    await client.query(
+      `INSERT INTO escrow_transactions (order_id, actor_id, action, amount, currency, previous_status, new_status, notes)
+       VALUES ($1, $2, 'HELD', $3, 'INR', 'ESCROW_PENDING', 'HELD', $4)`,
+      [orderId, userId, order.escrow_amount, req.body?.notes || `Escrow funded via ${paymentMethod}`]
+    );
+
+    await client.query('COMMIT');
+
+    emitToOrder(orderId, 'escrow:updated', {
+      orderId: Number(orderId),
+      escrow_status: 'HELD',
+      order_status: order.status,
+      escrow_amount: order.escrow_amount
+    });
+
+    await createNotification({
+      recipientId: order.farmer_id,
+      senderId: userId,
+      role: 'farmer',
+      type: 'ESCROW_FUNDED',
+      title: 'Escrow Funded',
+      message: `Escrow funded for Order #${orderId} — ready for dispatch`,
+      link: `/delivery/${orderId}`
+    });
 
     res.status(200).json({
       success: true,
-      message: escrowInfo.message,
-      data: escrowInfo
+      message: 'Escrow funded successfully in INR (₹).',
+      data: {
+        order_id: order.id,
+        escrow_amount: order.escrow_amount,
+        currency: 'INR',
+        order_status: order.status,
+        escrow_status: 'HELD'
+      }
     });
   } catch (error) {
-    console.error('Release escrow error:', error);
-    
-    // Handle MySQL errors from stored procedure
-    if (error.sqlState === '45000') {
-      return res.status(400).json({
+    await client.query('ROLLBACK');
+    console.error('Fund escrow error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error funding escrow.',
+      error: error.message
+    });
+  } finally {
+    client.release();
+  }
+};
+
+/**
+ * Release escrow (Ordering Retailer or Admin confirmation) - Calls PL/pgSQL release_escrow_payment
+ * POST /api/orders/:orderId/release-escrow
+ */
+const releaseEscrow = async (req, res) => {
+  const client = await db.getClient();
+  try {
+    const { orderId } = req.params;
+    const userId = req.user.id;
+    const userRole = req.user.role;
+    const notes = req.body?.notes || null;
+
+    await client.query('BEGIN');
+
+    const orderResult = await client.query(
+      'SELECT farmer_id, retailer_id, payment_status, status, dispute_status FROM orders WHERE id = $1 FOR UPDATE',
+      [orderId]
+    );
+
+    if (orderResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
         success: false,
-        message: error.sqlMessage
+        message: 'Order not found.'
       });
     }
 
+    const order = orderResult.rows[0];
+
+    if (userRole !== 'admin' && Number(order.retailer_id) !== Number(userId)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        success: false,
+        message: 'Only the ordering buyer or an admin can confirm delivery and release escrow.'
+      });
+    }
+
+    const { rows } = await client.query(
+      'SELECT * FROM release_escrow_payment($1, $2, $3, $4)',
+      [parseInt(orderId, 10), userId, notes, userRole === 'admin']
+    );
+
+    const fnResult = rows[0]?.release_escrow_payment;
+    if (!fnResult || !fnResult.success) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: fnResult?.message || 'Unable to release escrow.'
+      });
+    }
+
+    await client.query('COMMIT');
+
+    const newDisputeStatus = order.dispute_status === 'open' ? 'resolved_release' : order.dispute_status;
+
+    emitToOrder(orderId, 'escrow:updated', {
+      orderId: Number(orderId),
+      escrow_status: 'RELEASED',
+      order_status: 'COMPLETED',
+      dispute_status: newDisputeStatus
+    });
+
+    await createNotification({
+      recipientId: order.farmer_id,
+      senderId: userId,
+      role: 'farmer',
+      type: 'ESCROW_RELEASED',
+      title: 'Escrow Payment Released',
+      message: `Payment of ${formatINR(fnResult.data.amount_released)} released to your account for Order #${orderId}`,
+      link: `/delivery/${orderId}`
+    });
+
+    res.status(200).json({
+      success: true,
+      message: fnResult.message,
+      data: fnResult.data
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Release escrow error:', error);
     res.status(500).json({
       success: false,
       message: 'Error releasing escrow.',
       error: error.message
     });
+  } finally {
+    client.release();
   }
 };
 
 /**
- * Refund escrow (Admin/Farmer) - Calls MySQL stored procedure
- * POST /api/orders/refund-escrow/:orderId
+ * File a dispute on a HELD escrow order (Ordering Retailer only)
+ * POST /api/orders/:orderId/dispute
  */
-const refundEscrow = async (req, res) => {
+const fileDispute = async (req, res) => {
+  const client = await db.getClient();
   try {
     const { orderId } = req.params;
-    const farmerId = req.user.id;
+    const userId = req.user.id;
+    const { reason } = req.body;
 
-    // Verify order exists and belongs to farmer
-    const [orders] = await db.query(
-      'SELECT farmer_id, escrow_status FROM orders WHERE id = ?',
+    if (!reason || !reason.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'A dispute reason is required.'
+      });
+    }
+
+    await client.query('BEGIN');
+
+    const { rows } = await client.query(
+      'SELECT id, farmer_id, retailer_id, escrow_amount, status, payment_status, dispute_status FROM orders WHERE id = $1 FOR UPDATE',
       [orderId]
     );
 
-    if (orders.length === 0) {
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
         success: false,
         message: 'Order not found.'
       });
     }
 
-    const order = orders[0];
-
-    if (order.farmer_id !== farmerId) {
+    const order = rows[0];
+    if (Number(order.retailer_id) !== Number(userId)) {
+      await client.query('ROLLBACK');
       return res.status(403).json({
         success: false,
-        message: 'You can only refund escrow for your own orders.'
+        message: 'Only the ordering buyer can file a dispute for this order.'
       });
     }
 
-    if (order.escrow_status !== 'held') {
+    if (order.payment_status !== 'HELD') {
+      await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
-        message: 'Escrow is not in held status.'
+        message: 'Disputes can only be filed while funds are HELD in escrow.'
       });
     }
 
-    // Call stored procedure refund_escrow
-    const [result] = await db.query('CALL refund_escrow(?)', [orderId]);
+    if (order.dispute_status === 'open') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        success: false,
+        message: 'A dispute is already open for this order.'
+      });
+    }
 
-    // Result contains the refund details
-    const refundInfo = result[0][0];
+    const updated = await client.query(
+      `UPDATE orders
+       SET payment_status = 'DISPUTED',
+           dispute_status = 'open',
+           dispute_reason = $1,
+           disputed_by = $2,
+           disputed_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING id, status AS order_status, payment_status AS escrow_status, dispute_status, dispute_reason, disputed_at`,
+      [reason.trim(), userId, orderId]
+    );
+
+    await client.query(
+      `INSERT INTO escrow_transactions (order_id, actor_id, action, amount, currency, previous_status, new_status, notes)
+       VALUES ($1, $2, 'DISPUTED', $3, 'INR', 'HELD', 'DISPUTED', $4)`,
+      [orderId, userId, order.escrow_amount, `Dispute raised: ${reason.trim()}`]
+    );
+
+    await client.query('COMMIT');
+
+    emitToOrder(orderId, 'escrow:updated', {
+      orderId: Number(orderId),
+      escrow_status: 'DISPUTED',
+      dispute_status: 'open',
+      dispute_reason: updated.rows[0].dispute_reason
+    });
+
+    await createNotification({
+      recipientId: order.farmer_id,
+      senderId: userId,
+      role: 'farmer',
+      type: 'DISPUTE_RAISED',
+      title: 'Dispute Raised',
+      message: `Dispute raised on Order #${orderId}`,
+      link: `/delivery/${orderId}`
+    });
 
     res.status(200).json({
       success: true,
-      message: refundInfo.message,
-      data: refundInfo
+      message: 'Dispute filed successfully. Payout frozen pending admin review.',
+      data: updated.rows[0]
     });
   } catch (error) {
-    console.error('Refund escrow error:', error);
-    
-    // Handle MySQL errors from stored procedure
-    if (error.sqlState === '45000') {
-      return res.status(400).json({
+    await client.query('ROLLBACK');
+    console.error('File dispute error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error filing dispute.',
+      error: error.message
+    });
+  } finally {
+    client.release();
+  }
+};
+
+/**
+ * Refund escrow (Admin or Farmer cancellation) - Calls PL/pgSQL refund_escrow_payment
+ * POST /api/orders/:orderId/refund-escrow
+ */
+const refundEscrow = async (req, res) => {
+  const client = await db.getClient();
+  try {
+    const { orderId } = req.params;
+    const userId = req.user.id;
+    const userRole = req.user.role;
+    const reason = req.body?.reason || req.body?.notes || null;
+
+    await client.query('BEGIN');
+
+    const { rows: orderRows } = await client.query(
+      'SELECT id, farmer_id, retailer_id, payment_status, dispute_status FROM orders WHERE id = $1 FOR UPDATE',
+      [orderId]
+    );
+
+    if (orderRows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
         success: false,
-        message: error.sqlMessage
+        message: 'Order not found.'
       });
     }
 
+    const order = orderRows[0];
+
+    if (userRole !== 'admin' && Number(order.farmer_id) !== Number(userId)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        success: false,
+        message: 'Only an admin or the owning farmer can refund this order.'
+      });
+    }
+
+    const { rows } = await client.query(
+      'SELECT * FROM refund_escrow_payment($1, $2, $3)',
+      [parseInt(orderId, 10), userId, reason]
+    );
+
+    const fnResult = rows[0]?.refund_escrow_payment;
+    if (!fnResult || !fnResult.success) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: fnResult?.message || 'Unable to refund escrow.'
+      });
+    }
+
+    await client.query('COMMIT');
+
+    const newDisputeStatus = order.dispute_status === 'open' ? 'resolved_refund' : order.dispute_status;
+
+    emitToOrder(orderId, 'escrow:updated', {
+      orderId: Number(orderId),
+      escrow_status: 'REFUNDED',
+      order_status: 'CANCELLED',
+      dispute_status: newDisputeStatus
+    });
+
+    res.status(200).json({
+      success: true,
+      message: fnResult.message,
+      data: fnResult.data
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Refund escrow error:', error);
     res.status(500).json({
       success: false,
       message: 'Error refunding escrow.',
       error: error.message
     });
+  } finally {
+    client.release();
   }
 };
 
 /**
- * Update order status
+ * Update order status - Calls PL/pgSQL update_order_status
  * PUT /api/orders/:orderId/status
  */
 const updateOrderStatus = async (req, res) => {
   try {
     const { orderId } = req.params;
-    const { order_status } = req.body;
+    const rawStatus = req.body.order_status || req.body.status;
+    const newStatus = rawStatus ? String(rawStatus).toUpperCase() : '';
     const userId = req.user.id;
+    const userRole = req.user.role;
 
-    // Validate status
-    const validStatuses = ['pending', 'in_transit', 'delivered', 'cancelled'];
-    if (!validStatuses.includes(order_status)) {
+    if (!VALID_ORDER_STATUSES.includes(newStatus)) {
       return res.status(400).json({
         success: false,
         message: 'Invalid order status.'
       });
     }
 
-    // Verify order exists and user is involved
-    const [orders] = await db.query(
-      'SELECT farmer_id, retailer_id FROM orders WHERE id = ?',
+    const orderResult = await db.query(
+      'SELECT farmer_id, retailer_id FROM orders WHERE id = $1',
       [orderId]
     );
 
-    if (orders.length === 0) {
+    if (orderResult.rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Order not found.'
       });
     }
 
-    const order = orders[0];
-
-    if (order.farmer_id !== userId && order.retailer_id !== userId) {
+    const order = orderResult.rows[0];
+    if (
+      userRole !== 'admin' &&
+      !isOwnerOrAdmin(req.user, order.farmer_id, false) &&
+      !isOwnerOrAdmin(req.user, order.retailer_id, false)
+    ) {
       return res.status(403).json({
         success: false,
         message: 'Access denied.'
       });
     }
 
-    // Update order status
-    await db.query(
-      'UPDATE orders SET order_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      [order_status, orderId]
+    if (userRole === 'farmer' && newStatus === 'COMPLETED') {
+      return res.status(403).json({
+        success: false,
+        message: 'Only buyer escrow confirmation or admin can mark an order COMPLETED.'
+      });
+    }
+    if (userRole === 'retailer' && !['DELIVERED', 'CANCELLED'].includes(newStatus)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Retailers can only confirm delivery or request cancellation.'
+      });
+    }
+
+    const { rows: fnRows } = await db.query(
+      'SELECT * FROM update_order_status($1, $2)',
+      [parseInt(orderId, 10), newStatus]
     );
 
-    // Get updated order
-    const [updatedOrder] = await db.query(
-      'SELECT * FROM order_details WHERE id = ?',
+    const fnResult = fnRows[0]?.update_order_status;
+    if (!fnResult || !fnResult.success) {
+      return res.status(400).json({
+        success: false,
+        message: fnResult?.message || 'Error updating order status.'
+      });
+    }
+
+    const { rows: updatedRows } = await db.query(
+      `SELECT
+        o.*,
+        o.total_amount AS amount,
+        COALESCE(o.currency, 'INR') AS currency,
+        o.status AS order_status,
+        o.payment_status AS escrow_status,
+        p.name AS product_name,
+        f.name AS farmer_name,
+        r.name AS retailer_name
+      FROM orders o
+      JOIN products p ON o.product_id = p.id
+      JOIN users f ON o.farmer_id = f.id
+      JOIN users r ON o.retailer_id = r.id
+      WHERE o.id = $1`,
       [orderId]
     );
 
+    emitToOrder(orderId, 'delivery:updated', {
+      orderId: Number(orderId),
+      orderStatus: newStatus
+    });
+
     res.status(200).json({
       success: true,
-      message: 'Order status updated successfully.',
-      data: updatedOrder[0]
+      message: fnResult.message,
+      data: updatedRows[0]
     });
   } catch (error) {
     console.error('Update order status error:', error);
@@ -345,41 +679,40 @@ const getOrderStats = async (req, res) => {
     const userId = req.user.id;
     const userRole = req.user.role;
 
-    const userField = userRole === 'farmer' ? 'farmer_id' : 'retailer_id';
+    const whereClause =
+      userRole === 'admin'
+        ? ''
+        : userRole === 'farmer'
+          ? 'WHERE farmer_id = $1'
+          : 'WHERE retailer_id = $1';
+    const params = userRole === 'admin' ? [] : [userId];
 
-    // Get all orders for the user
-    const { data: orders, error } = await supabase
-      .from('orders')
-      .select('*')
-      .eq(userField, userId);
+    const { rows: orders } = await db.query(
+      `SELECT total_amount, status, payment_status FROM orders ${whereClause}`,
+      params
+    );
 
-    if (error) {
-      throw error;
-    }
+    const totalOrders = orders.length;
+    const totalAmount = orders.reduce((sum, order) => sum + (parseFloat(order.total_amount) || 0), 0);
 
-    // Calculate statistics
-    const totalOrders = orders?.length || 0;
-    const totalAmount = orders?.reduce((sum, order) => sum + (parseFloat(order.total_amount) || 0), 0) || 0;
-
-    // Count by status
     const statusCounts = {};
-    orders?.forEach(order => {
-      const status = order.status || 'pending';
+    orders.forEach(order => {
+      const status = order.status || 'ORDER_CREATED';
       statusCounts[status] = (statusCounts[status] || 0) + 1;
     });
 
-    // Count by payment status  
     const paymentCounts = {};
-    orders?.forEach(order => {
-      const paymentStatus = order.payment_status || 'pending';
+    orders.forEach(order => {
+      const paymentStatus = order.payment_status || 'ESCROW_PENDING';
       paymentCounts[paymentStatus] = (paymentCounts[paymentStatus] || 0) + 1;
     });
 
     res.status(200).json({
       success: true,
       data: {
-        totalOrders: totalOrders,
-        totalAmount: totalAmount,
+        totalOrders,
+        totalAmount,
+        currency: 'INR',
         ordersByStatus: statusCounts,
         paymentByStatus: paymentCounts
       }
@@ -396,9 +729,12 @@ const getOrderStats = async (req, res) => {
 
 module.exports = {
   getAllOrders,
+  getOrders: getAllOrders,
   getOrderById,
+  fundEscrow,
   releaseEscrow,
   refundEscrow,
+  fileDispute,
   updateOrderStatus,
   getOrderStats
 };

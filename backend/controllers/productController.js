@@ -1,20 +1,12 @@
 /**
  * Product Controller
- * Handles product CRUD operations with MySQL and MongoDB (images)
+ * Handles product CRUD operations with PostgreSQL and MongoDB GridFS (images)
  */
 
-const { supabase } = require('../config/supabase');
-const { getDB, getGridFSBucket } = require('../config/mongo');
+const { ObjectId } = require('mongodb');
 const { Readable } = require('stream');
-
-// Temporary adapter for remaining db.query calls
-const db = {
-  query: async (sql, params = []) => {
-    console.warn('⚠️ Legacy db.query call detected:', sql);
-    console.warn('⚠️ This needs to be converted to Supabase');
-    throw new Error('Legacy database query not supported. Please use Supabase client.');
-  }
-};
+const db = require('../config/postgres');
+const { getGridFSBucket } = require('../config/mongo');
 
 /**
  * Get all available products
@@ -24,56 +16,50 @@ const getAllProducts = async (req, res) => {
   try {
     const { category, minPrice, maxPrice, search } = req.query;
 
-    // Start with base query - get products with farmer info
-    let query = supabase
-      .from('products')
-      .select(`
-        *,
-        farmer_name:users!farmer_id(name),
-        farmer_phone:users!farmer_id(phone)
-      `)
-      .eq('status', 'available'); // Only show available products
+    const conditions = ["p.status = 'available'"];
+    const params = [];
+    let paramIndex = 1;
 
-    // Apply filters
     if (category) {
-      query = query.eq('category', category);
+      conditions.push(`p.category = $${paramIndex++}`);
+      params.push(category);
     }
 
     if (minPrice) {
-      query = query.gte('base_price', parseFloat(minPrice));
+      conditions.push(`p.base_price >= $${paramIndex++}`);
+      params.push(parseFloat(minPrice));
     }
 
     if (maxPrice) {
-      query = query.lte('base_price', parseFloat(maxPrice));
+      conditions.push(`p.base_price <= $${paramIndex++}`);
+      params.push(parseFloat(maxPrice));
     }
 
     if (search) {
-      query = query.or(`name.ilike.%${search}%,description.ilike.%${search}%`);
+      conditions.push(`(p.name ILIKE $${paramIndex} OR p.description ILIKE $${paramIndex})`);
+      params.push(`%${search}%`);
+      paramIndex++;
     }
 
-    // Order by created_at descending
-    query = query.order('created_at', { ascending: false });
+    const sql = `
+      SELECT
+        p.*,
+        COALESCE(u.name, 'Unknown Farmer') AS farmer_name,
+        u.phone AS farmer_phone,
+        COALESCE((SELECT COUNT(*)::int FROM bids WHERE product_id = p.id AND status = 'pending'), 0) AS active_bids,
+        (SELECT MAX(bid_amount) FROM bids WHERE product_id = p.id AND status = 'pending') AS highest_bid
+      FROM products p
+      JOIN users u ON p.farmer_id = u.id
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY p.created_at DESC
+    `;
 
-    const { data: products, error } = await query;
-
-    if (error) {
-      console.error('Get products error:', error);
-      throw error;
-    }
-
-    // Format the data to match expected structure
-    const formattedProducts = products?.map(product => ({
-      ...product,
-      farmer_name: product.farmer_name?.name || 'Unknown Farmer',
-      farmer_phone: product.farmer_phone?.phone || null,
-      active_bids: 0, // TODO: Count active bids
-      highest_bid: null // TODO: Get highest bid
-    })) || [];
+    const { rows } = await db.query(sql, params);
 
     res.status(200).json({
       success: true,
-      count: formattedProducts.length,
-      data: formattedProducts
+      count: rows.length,
+      data: rows
     });
   } catch (error) {
     console.error('Get products error:', error);
@@ -93,40 +79,30 @@ const getProductById = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const { data: product, error } = await supabase
-      .from('products')
-      .select(`
-        *,
-        farmer_name:users!farmer_id(name),
-        farmer_phone:users!farmer_id(phone)
-      `)
-      .eq('id', id)
-      .maybeSingle();
+    const { rows } = await db.query(
+      `SELECT
+        p.*,
+        COALESCE(u.name, 'Unknown Farmer') AS farmer_name,
+        u.phone AS farmer_phone,
+        u.address AS farmer_address,
+        COALESCE((SELECT COUNT(*)::int FROM bids WHERE product_id = p.id AND status = 'pending'), 0) AS active_bids,
+        (SELECT MAX(bid_amount) FROM bids WHERE product_id = p.id AND status = 'pending') AS highest_bid
+      FROM products p
+      JOIN users u ON p.farmer_id = u.id
+      WHERE p.id = $1`,
+      [id]
+    );
 
-    if (error) {
-      console.error('Get product by ID error:', error);
-      throw error;
-    }
-
-    if (!product) {
+    if (rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Product not found.'
       });
     }
 
-    // Format the data
-    const formattedProduct = {
-      ...product,
-      farmer_name: product.farmer_name?.name || 'Unknown Farmer',
-      farmer_phone: product.farmer_phone?.phone || null,
-      active_bids: 0, // TODO: Count active bids
-      highest_bid: null // TODO: Get highest bid
-    };
-
     res.status(200).json({
       success: true,
-      data: formattedProduct
+      data: rows[0]
     });
   } catch (error) {
     console.error('Get product error:', error);
@@ -159,7 +135,7 @@ const createProduct = async (req, res) => {
     if (isNaN(quantity) || isNaN(base_price) || quantity <= 0 || base_price <= 0) {
       return res.status(400).json({
         success: false,
-        message: 'Quantity and base price must be positive numbers.'
+        message: 'Quantity and base price (in INR) must be positive numbers.'
       });
     }
 
@@ -190,28 +166,31 @@ const createProduct = async (req, res) => {
       });
     }
 
-    // Create product in Supabase
-    const { data: newProduct, error } = await supabase
-      .from('products')
-      .insert([{
-        farmer_id: farmerId,
+    // Create product in PostgreSQL (INR currency default)
+    const { rows } = await db.query(
+      `INSERT INTO products (farmer_id, name, description, category, quantity, unit, base_price, currency, image_id, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'INR', $8, 'available')
+       RETURNING *`,
+      [
+        farmerId,
         name,
-        description: description || null,
-        category: category || null,
-        quantity: parseFloat(quantity),
-        unit: unit || 'kg',
-        base_price: parseFloat(base_price),
-        image_id: imageId,
-        status: 'available'
-      }])
-      .select(`
-        *,
-        users!farmer_id (name, phone)
-      `)
-      .single();
+        description || null,
+        category || null,
+        parseFloat(quantity),
+        unit || 'kg',
+        parseFloat(base_price),
+        imageId
+      ]
+    );
 
-    if (error) {
-      throw error;
+    const newProduct = rows[0];
+    const farmerResult = await db.query(
+      'SELECT name, phone FROM users WHERE id = $1',
+      [farmerId]
+    );
+    if (farmerResult.rows[0]) {
+      newProduct.farmer_name = farmerResult.rows[0].name;
+      newProduct.farmer_phone = farmerResult.rows[0].phone;
     }
 
     res.status(201).json({
@@ -240,70 +219,79 @@ const updateProduct = async (req, res) => {
     const { name, description, category, quantity, unit, base_price, status } = req.body;
 
     // Verify product ownership
-    const { data: product, error: productError } = await supabase
-      .from('products')
-      .select('farmer_id')
-      .eq('id', id)
-      .single();
+    const existingResult = await db.query(
+      'SELECT farmer_id FROM products WHERE id = $1',
+      [id]
+    );
 
-    if (productError || !product) {
+    if (existingResult.rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Product not found.'
       });
     }
 
-    if (product.farmer_id !== farmerId) {
+    if (existingResult.rows[0].farmer_id !== farmerId) {
       return res.status(403).json({
         success: false,
         message: 'You can only update your own products.'
       });
     }
 
-    // Build update data object
-    const updateData = {};
+    // Build parameterized update fields
+    const fields = [];
+    const values = [];
+    let paramIndex = 1;
 
-    if (name) updateData.name = name;
-    if (description !== undefined) updateData.description = description;
-    if (category) updateData.category = category;
-    if (quantity) updateData.quantity = parseFloat(quantity);
-    if (unit) updateData.unit = unit;
-    if (base_price) updateData.base_price = parseFloat(base_price);
+    if (name) {
+      fields.push(`name = $${paramIndex++}`);
+      values.push(name);
+    }
+    if (description !== undefined) {
+      fields.push(`description = $${paramIndex++}`);
+      values.push(description);
+    }
+    if (category) {
+      fields.push(`category = $${paramIndex++}`);
+      values.push(category);
+    }
+    if (quantity) {
+      fields.push(`quantity = $${paramIndex++}`);
+      values.push(parseFloat(quantity));
+    }
+    if (unit) {
+      fields.push(`unit = $${paramIndex++}`);
+      values.push(unit);
+    }
+    if (base_price) {
+      fields.push(`base_price = $${paramIndex++}`);
+      values.push(parseFloat(base_price));
+    }
     if (status && ['available', 'removed'].includes(status)) {
-      updateData.status = status;
+      fields.push(`status = $${paramIndex++}`);
+      values.push(status);
     }
 
-    // Add updated timestamp
-    updateData.updated_at = new Date().toISOString();
-
-    if (Object.keys(updateData).length === 0) {
+    if (fields.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'No fields to update.'
       });
     }
 
-    // Update product
-    const { data: updatedProduct, error: updateError } = await supabase
-      .from('products')
-      .update(updateData)
-      .eq('id', id)
-      .select(`
-        *,
-        farmer:users!farmer_id(name, phone),
-        active_bids:bids!product_id(count),
-        highest_bid:bids!product_id(bid_amount)
-      `)
-      .single();
-
-    if (updateError) {
-      throw updateError;
-    }
+    values.push(id);
+    const { rows } = await db.query(
+      `UPDATE products
+       SET ${fields.join(', ')}, updated_at = NOW()
+       WHERE id = $${paramIndex}
+       RETURNING *`,
+      values
+    );
 
     res.status(200).json({
       success: true,
       message: 'Product updated successfully.',
-      data: updatedProduct
+      data: rows[0]
     });
   } catch (error) {
     console.error('Update product error:', error);
@@ -325,19 +313,19 @@ const deleteProduct = async (req, res) => {
     const farmerId = req.user.id;
 
     // Verify product ownership
-    const { data: product, error: productError } = await supabase
-      .from('products')
-      .select('farmer_id, image_id')
-      .eq('id', id)
-      .single();
+    const { rows } = await db.query(
+      'SELECT farmer_id, image_id FROM products WHERE id = $1',
+      [id]
+    );
 
-    if (productError || !product) {
+    if (rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Product not found.'
       });
     }
 
+    const product = rows[0];
     if (product.farmer_id !== farmerId) {
       return res.status(403).json({
         success: false,
@@ -345,25 +333,18 @@ const deleteProduct = async (req, res) => {
       });
     }
 
-    // Delete image from MongoDB if exists
-    if (product.image_id) {
+    // Delete image from MongoDB GridFS if exists and is a valid ObjectId
+    if (product.image_id && ObjectId.isValid(product.image_id)) {
       try {
         const bucket = getGridFSBucket();
-        await bucket.delete(product.image_id);
+        await bucket.delete(new ObjectId(product.image_id));
       } catch (error) {
         console.log('Warning: Could not delete image:', error.message);
       }
     }
 
     // Delete product (cascade will delete related bids)
-    const { error: deleteError } = await supabase
-      .from('products')
-      .delete()
-      .eq('id', id);
-
-    if (deleteError) {
-      throw deleteError;
-    }
+    await db.query('DELETE FROM products WHERE id = $1', [id]);
 
     res.status(200).json({
       success: true,
@@ -380,21 +361,20 @@ const deleteProduct = async (req, res) => {
 };
 
 /**
- * Get product image
+ * Get product image from MongoDB GridFS
  * GET /api/products/:id/image
  */
 const getProductImage = async (req, res) => {
   try {
     const { id } = req.params;
 
-    // Get image_id from product
-    const { data: product, error: productError } = await supabase
-      .from('products')
-      .select('image_id')
-      .eq('id', id)
-      .single();
+    const { rows } = await db.query(
+      'SELECT image_id FROM products WHERE id = $1',
+      [id]
+    );
 
-    if (productError || !product || !product.image_id) {
+    const product = rows[0];
+    if (!product || !product.image_id || !ObjectId.isValid(product.image_id)) {
       return res.status(404).json({
         success: false,
         message: 'Image not found.'
@@ -402,17 +382,21 @@ const getProductImage = async (req, res) => {
     }
 
     const bucket = getGridFSBucket();
-    const downloadStream = bucket.openDownloadStream(product.image_id);
+    const downloadStream = bucket.openDownloadStream(new ObjectId(product.image_id));
 
     downloadStream.on('error', () => {
-      res.status(404).json({
-        success: false,
-        message: 'Image not found in storage.'
-      });
+      if (!res.headersSent) {
+        res.status(404).json({
+          success: false,
+          message: 'Image not found in storage.'
+        });
+      }
     });
 
     downloadStream.on('file', (file) => {
-      res.set('Content-Type', file.contentType);
+      if (file.contentType) {
+        res.set('Content-Type', file.contentType);
+      }
     });
 
     downloadStream.pipe(res);
@@ -434,20 +418,15 @@ const getFarmerProducts = async (req, res) => {
   try {
     const farmerId = req.user.id;
 
-    const { data: products, error } = await supabase
-      .from('products')
-      .select('*')
-      .eq('farmer_id', farmerId)
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      throw error;
-    }
+    const { rows } = await db.query(
+      'SELECT * FROM products WHERE farmer_id = $1 ORDER BY created_at DESC',
+      [farmerId]
+    );
 
     res.status(200).json({
       success: true,
-      count: products?.length || 0,
-      data: products || []
+      count: rows.length,
+      data: rows
     });
   } catch (error) {
     console.error('Get farmer products error:', error);

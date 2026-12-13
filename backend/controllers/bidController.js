@@ -1,45 +1,95 @@
 /**
  * Bid Controller
- * Handles bidding operations and stored procedure calls
+ * Handles bidding operations and PostgreSQL PL/pgSQL function calls
  */
 
-const { supabase } = require('../config/supabase');
+const db = require('../config/postgres');
+const { emitToProduct } = require('../config/socket');
+const { createNotification, formatINR } = require('../utils/notifications');
 
-// Temporary database adapter for MySQL calls (TODO: Convert to Supabase)
-const db = {
-  query: async (query, params) => {
-    console.warn('Legacy MySQL query detected:', query);
-    console.warn('TODO: Convert to Supabase. Returning empty result for now.');
-    return [[]]; // Return empty result to prevent crashes
-  }
+/**
+ * Normalize bid payload so frontend components receive consistent, flattened fields
+ */
+const formatBid = (row) => {
+  const quantity = parseFloat(row.quantity_requested ?? row.quantity ?? 0);
+  const bidAmount = parseFloat(row.bid_amount ?? 0);
+  return {
+    ...row,
+    bid_amount: bidAmount,
+    quantity,
+    quantity_requested: quantity,
+    currency: row.currency || 'INR',
+    product_name: row.product_name || 'Unknown Product',
+    retailer_name: row.retailer_name || 'Unknown Retailer',
+    farmer_name: row.farmer_name || 'Unknown Farmer',
+    status: row.status || 'pending'
+  };
 };
 
 /**
- * Get all bids for a product
+ * Get all bids for a product (scoped by role & ownership)
+ * - Owning farmer & admin: all bids on the product
+ * - Retailer: only their own bids on the product
+ * - Other farmers: empty list (competitor bids are private)
  * GET /api/bids/product/:productId
  */
 const getBidsByProduct = async (req, res) => {
   try {
     const { productId } = req.params;
+    const { id: userId, role: userRole } = req.user;
 
-    const { data: bids, error } = await supabase
-      .from('bids')
-      .select(`
-        *,
-        retailer:users!retailer_id(name, phone),
-        product:products!product_id(name, category, base_price)
-      `)
-      .eq('product_id', productId)
-      .order('created_at', { ascending: false });
+    const prodRes = await db.query(
+      'SELECT farmer_id FROM products WHERE id = $1',
+      [productId]
+    );
 
-    if (error) {
-      throw error;
+    if (prodRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Product not found.'
+      });
     }
+
+    const isProductOwner = Number(prodRes.rows[0].farmer_id) === Number(userId);
+    const isAdmin = userRole === 'admin';
+
+    if (userRole === 'farmer' && !isProductOwner) {
+      return res.status(200).json({
+        success: true,
+        count: 0,
+        data: []
+      });
+    }
+
+    const whereExtra = !isAdmin && !isProductOwner ? 'AND b.retailer_id = $2' : '';
+    const params = !isAdmin && !isProductOwner ? [productId, userId] : [productId];
+
+    const { rows } = await db.query(
+      `SELECT
+        b.*,
+        b.quantity AS quantity_requested,
+        u.name AS retailer_name,
+        u.email AS retailer_email,
+        u.phone AS retailer_phone,
+        p.name AS product_name,
+        p.category,
+        p.base_price,
+        f.name AS farmer_name
+      FROM bids b
+      JOIN users u ON b.retailer_id = u.id
+      JOIN products p ON b.product_id = p.id
+      JOIN users f ON p.farmer_id = f.id
+      WHERE b.product_id = $1 ${whereExtra}
+      ORDER BY b.created_at DESC`,
+      params
+    );
+
+    const formatted = rows.map(formatBid);
 
     res.status(200).json({
       success: true,
-      count: bids?.length || 0,
-      data: bids || []
+      count: formatted.length,
+      data: formatted
     });
   } catch (error) {
     console.error('Get bids error:', error);
@@ -59,24 +109,31 @@ const getRetailerBids = async (req, res) => {
   try {
     const retailerId = req.user.id;
 
-    const { data: bids, error } = await supabase
-      .from('bids')
-      .select(`
-        *,
-        product:products!product_id(name, category, base_price),
-        retailer:users!retailer_id(name, phone)
-      `)
-      .eq('retailer_id', retailerId)
-      .order('created_at', { ascending: false });
+    const { rows } = await db.query(
+      `SELECT
+        b.*,
+        b.quantity AS quantity_requested,
+        p.name AS product_name,
+        p.category,
+        p.base_price,
+        f.name AS farmer_name,
+        u.name AS retailer_name,
+        u.phone AS retailer_phone
+      FROM bids b
+      JOIN products p ON b.product_id = p.id
+      JOIN users f ON p.farmer_id = f.id
+      JOIN users u ON b.retailer_id = u.id
+      WHERE b.retailer_id = $1
+      ORDER BY b.created_at DESC`,
+      [retailerId]
+    );
 
-    if (error) {
-      throw error;
-    }
+    const formatted = rows.map(formatBid);
 
     res.status(200).json({
       success: true,
-      count: bids?.length || 0,
-      data: bids || []
+      count: formatted.length,
+      data: formatted
     });
   } catch (error) {
     console.error('Get retailer bids error:', error);
@@ -96,46 +153,31 @@ const getFarmerBids = async (req, res) => {
   try {
     const farmerId = req.user.id;
 
-    // First, get the farmer's product IDs
-    const { data: products, error: productsError } = await supabase
-      .from('products')
-      .select('id')
-      .eq('farmer_id', farmerId);
+    const { rows } = await db.query(
+      `SELECT
+        b.*,
+        b.quantity AS quantity_requested,
+        p.name AS product_name,
+        p.category,
+        p.base_price,
+        f.name AS farmer_name,
+        u.name AS retailer_name,
+        u.phone AS retailer_phone
+      FROM bids b
+      JOIN products p ON b.product_id = p.id
+      JOIN users f ON p.farmer_id = f.id
+      JOIN users u ON b.retailer_id = u.id
+      WHERE p.farmer_id = $1
+      ORDER BY b.created_at DESC`,
+      [farmerId]
+    );
 
-    if (productsError) {
-      throw productsError;
-    }
-
-    const productIds = products?.map(p => p.id) || [];
-
-    // If no products, return empty bids
-    if (productIds.length === 0) {
-      return res.status(200).json({
-        success: true,
-        count: 0,
-        data: []
-      });
-    }
-
-    // Get bids for farmer's products
-    const { data: bids, error } = await supabase
-      .from('bids')
-      .select(`
-        *,
-        product:products!product_id(name, category, base_price),
-        retailer:users!retailer_id(name, phone)
-      `)
-      .in('product_id', productIds)
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      throw error;
-    }
+    const formatted = rows.map(formatBid);
 
     res.status(200).json({
       success: true,
-      count: bids?.length || 0,
-      data: bids || []
+      count: formatted.length,
+      data: formatted
     });
   } catch (error) {
     console.error('Get farmer bids error:', error);
@@ -154,37 +196,39 @@ const getFarmerBids = async (req, res) => {
 const placeBid = async (req, res) => {
   try {
     const retailerId = req.user.id;
-    const { product_id, bid_amount, quantity_requested, message } = req.body;
+    const { product_id, bid_amount, quantity_requested, quantity, message } = req.body;
+    const requestedQty = quantity_requested ?? quantity;
 
-    // Validate required fields
-    if (!product_id || !bid_amount || !quantity_requested) {
+    if (!product_id || !bid_amount || !requestedQty) {
       return res.status(400).json({
         success: false,
         message: 'Product ID, bid amount, and quantity are required.'
       });
     }
 
-    // Validate numeric fields
-    if (isNaN(bid_amount) || isNaN(quantity_requested) || bid_amount <= 0 || quantity_requested <= 0) {
+    if (isNaN(bid_amount) || isNaN(requestedQty) || bid_amount <= 0 || requestedQty <= 0) {
       return res.status(400).json({
         success: false,
-        message: 'Bid amount and quantity must be positive numbers.'
+        message: 'Bid amount (in INR) and quantity must be positive numbers.'
       });
     }
 
-    // Check if product exists and is available
-    const { data: product, error: productError } = await supabase
-      .from('products')
-      .select('id, farmer_id, quantity, base_price, status')
-      .eq('id', product_id)
-      .single();
+    const productResult = await db.query(
+      `SELECT p.id, p.farmer_id, p.name AS product_name, p.quantity, p.base_price, p.status, f.name AS farmer_name
+       FROM products p
+       JOIN users f ON p.farmer_id = f.id
+       WHERE p.id = $1`,
+      [product_id]
+    );
 
-    if (productError || !product) {
+    if (productResult.rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Product not found.'
       });
     }
+
+    const product = productResult.rows[0];
 
     if (product.status !== 'available') {
       return res.status(400).json({
@@ -193,15 +237,13 @@ const placeBid = async (req, res) => {
       });
     }
 
-    // Check if requested quantity is available
-    if (quantity_requested > product.quantity) {
+    if (parseFloat(requestedQty) > parseFloat(product.quantity)) {
       return res.status(400).json({
         success: false,
         message: `Only ${product.quantity} units available.`
       });
     }
 
-    // Prevent farmers from bidding on their own products
     if (product.farmer_id === retailerId) {
       return res.status(403).json({
         success: false,
@@ -209,47 +251,67 @@ const placeBid = async (req, res) => {
       });
     }
 
-    // Check if retailer already has a pending bid on this product
-    const { data: existingBids, error: existingError } = await supabase
-      .from('bids')
-      .select('id')
-      .eq('product_id', product_id)
-      .eq('retailer_id', retailerId)
-      .eq('status', 'pending');
+    const existingResult = await db.query(
+      "SELECT id FROM bids WHERE product_id = $1 AND retailer_id = $2 AND status = 'pending'",
+      [product_id, retailerId]
+    );
 
-    if (existingError) {
-      throw existingError;
-    }
-
-    if (existingBids && existingBids.length > 0) {
+    if (existingResult.rows.length > 0) {
       return res.status(409).json({
         success: false,
         message: 'You already have a pending bid on this product.'
       });
     }
 
-    // Create bid
-    const { data: newBid, error: insertError } = await supabase
-      .from('bids')
-      .insert({
-        product_id: product_id,
-        retailer_id: retailerId,
-        bid_amount: parseFloat(bid_amount),
-        quantity: parseFloat(quantity_requested),
-        message: message || null,
-        status: 'pending'
-      })
-      .select()
-      .single();
+    const insertResult = await db.query(
+      `WITH inserted AS (
+         INSERT INTO bids (product_id, retailer_id, bid_amount, quantity, message, status)
+         VALUES ($1, $2, $3, $4, $5, 'pending')
+         RETURNING *
+       )
+       SELECT
+         i.*,
+         i.quantity AS quantity_requested,
+         p.name AS product_name,
+         f.name AS farmer_name,
+         u.name AS retailer_name
+       FROM inserted i
+       JOIN products p ON i.product_id = p.id
+       JOIN users f ON p.farmer_id = f.id
+       JOIN users u ON i.retailer_id = u.id`,
+      [product_id, retailerId, parseFloat(bid_amount), parseFloat(requestedQty), message || null]
+    );
 
-    if (insertError) {
-      throw insertError;
-    }
+    const formattedBid = formatBid(insertResult.rows[0]);
+
+    const statsRes = await db.query(
+      "SELECT COUNT(*)::int AS active_bids, MAX(bid_amount) AS highest_bid FROM bids WHERE product_id = $1 AND status = 'pending'",
+      [product_id]
+    );
+    const activeBids = statsRes.rows[0]?.active_bids || 0;
+    const highestBid = statsRes.rows[0]?.highest_bid !== null ? parseFloat(statsRes.rows[0].highest_bid) : null;
+
+    emitToProduct(product_id, 'bid:placed', {
+      productId: Number(product_id),
+      bid: formattedBid,
+      active_bids: activeBids,
+      highest_bid: highestBid
+    });
+
+    await createNotification({
+      recipientId: product.farmer_id,
+      senderId: retailerId,
+      role: 'farmer',
+      type: 'BID_PLACED',
+      title: 'New Bid Received',
+      message: `New bid of ${formatINR(bid_amount)} received on ${product.product_name}`,
+      link: `/products/${product_id}`
+    });
 
     res.status(201).json({
       success: true,
       message: 'Bid placed successfully.',
-      data: newBid
+      data: formattedBid
     });
   } catch (error) {
     console.error('Place bid error:', error);
@@ -262,144 +324,159 @@ const placeBid = async (req, res) => {
 };
 
 /**
- * Accept a bid (Farmer only) - Updated for Supabase
+ * Accept a bid (Farmer only) - Calls PL/pgSQL accept_bid_and_create_order inside a transaction
  * POST /api/bids/accept/:bidId
  */
 const acceptBid = async (req, res) => {
+  const client = await db.getClient();
   try {
     const { bidId } = req.params;
     const farmerId = req.user.id;
+    const deliveryAddress = req.body?.delivery_address || null;
 
-    // Get bid with product and retailer information
-    const { data: bid, error: bidError } = await supabase
-      .from('bids')
-      .select(`
-        *,
-        product:products!product_id(*),
-        retailer:users!retailer_id(name, email)
-      `)
-      .eq('id', bidId)
-      .single();
+    await client.query('BEGIN');
 
-    if (bidError || !bid) {
+    // Lock and verify bid ownership
+    const bidResult = await client.query(
+      `SELECT
+        b.id, b.product_id, b.retailer_id, b.status, b.quantity, b.bid_amount,
+        p.farmer_id, p.name AS product_name,
+        u.name AS retailer_name, u.address AS retailer_address
+      FROM bids b
+      JOIN products p ON b.product_id = p.id
+      JOIN users u ON b.retailer_id = u.id
+      WHERE b.id = $1
+      FOR UPDATE OF b`,
+      [bidId]
+    );
+
+    if (bidResult.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
         success: false,
         message: 'Bid not found.'
       });
     }
 
-    // Verify farmer owns the product
-    if (bid.product.farmer_id !== farmerId) {
+    const bid = bidResult.rows[0];
+
+    if (bid.farmer_id !== farmerId) {
+      await client.query('ROLLBACK');
       return res.status(403).json({
         success: false,
         message: 'You can only accept bids on your own products.'
       });
     }
 
-    // Check bid status
     if (bid.status !== 'pending') {
+      await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
         message: 'Bid is not in pending status.'
       });
     }
 
-    // Check if enough quantity available
-    if (bid.quantity > bid.product.quantity) {
+    // Capture other pending bidders on this product before acceptance rejects them
+    const otherPendingRes = await client.query(
+      "SELECT retailer_id FROM bids WHERE product_id = $1 AND status = 'pending' AND id != $2",
+      [bid.product_id, bidId]
+    );
+    const rejectedRetailerIds = Array.from(new Set(otherPendingRes.rows.map((r) => r.retailer_id)));
+
+    const { rows } = await client.query(
+      'SELECT * FROM accept_bid_and_create_order($1, $2)',
+      [parseInt(bidId, 10), deliveryAddress || bid.retailer_address || null]
+    );
+
+    const fnResult = rows[0]?.accept_bid_and_create_order;
+    if (!fnResult || !fnResult.success) {
+      await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
-        message: 'Insufficient product quantity available.'
+        message: fnResult?.message || 'Unable to accept bid.'
       });
     }
 
-    // Calculate order details
-    const orderAmount = bid.bid_amount * bid.quantity;
-    
-    // Update bid status to accepted
-    const { error: updateBidError } = await supabase
-      .from('bids')
-      .update({ 
-        status: 'accepted',
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', bidId);
+    await client.query('COMMIT');
 
-    if (updateBidError) {
-      throw updateBidError;
-    }
+    const [prodRes, statsRes] = await Promise.all([
+      db.query('SELECT quantity, status FROM products WHERE id = $1', [bid.product_id]),
+      db.query(
+        "SELECT COUNT(*)::int AS active_bids, MAX(bid_amount) AS highest_bid FROM bids WHERE product_id = $1 AND status = 'pending'",
+        [bid.product_id]
+      )
+    ]);
 
-    // Create order
-    const { data: order, error: orderError } = await supabase
-      .from('orders')
-      .insert({
-        bid_id: bidId,
-        farmer_id: farmerId,
-        retailer_id: bid.retailer_id,
-        product_id: bid.product_id,
-        quantity: bid.quantity,
-        total_amount: orderAmount,
-        escrow_amount: orderAmount, // Full amount in escrow
-        status: 'confirmed',
-        payment_status: 'escrowed',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      })
-      .select()
-      .single();
+    const prodState = prodRes.rows[0] || {};
+    const statsState = statsRes.rows[0] || {};
 
-    if (orderError) {
-      console.error('Order creation error:', orderError);
-      // Don't fail the entire operation if order creation fails
-    }
+    emitToProduct(bid.product_id, 'bid:accepted', {
+      productId: Number(bid.product_id),
+      bidId: fnResult.data.bid_id,
+      orderId: fnResult.data.order_id,
+      orderAmount: fnResult.data.escrow_amount,
+      order_status: 'ORDER_CREATED',
+      escrow_status: 'ESCROW_PENDING',
+      trackingId: fnResult.data.tracking_id,
+      remainingQuantity: prodState.quantity !== undefined ? parseFloat(prodState.quantity) : undefined,
+      productStatus: prodState.status || 'sold',
+      active_bids: statsState.active_bids || 0,
+      highest_bid: statsState.highest_bid !== null && statsState.highest_bid !== undefined
+        ? parseFloat(statsState.highest_bid)
+        : null
+    });
 
-    // Update product quantity
-    const newQuantity = bid.product.quantity - bid.quantity;
-    const newStatus = newQuantity <= 0 ? 'sold' : 'available';
-    
-    const { error: updateProductError } = await supabase
-      .from('products')
-      .update({ 
-        quantity: newQuantity,
-        status: newStatus,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', bid.product.product_id || bid.product_id);
-
-    if (updateProductError) {
-      throw updateProductError;
-    }
-
-    // Reject other pending bids for this product
-    await supabase
-      .from('bids')
-      .update({ 
-        status: 'rejected',
-        updated_at: new Date().toISOString()
-      })
-      .eq('product_id', bid.product_id)
-      .eq('status', 'pending')
-      .neq('id', bidId);
+    await Promise.all([
+      createNotification({
+        recipientId: bid.retailer_id,
+        senderId: farmerId,
+        role: 'retailer',
+        type: 'BID_ACCEPTED',
+        title: 'Bid Accepted',
+        message: `Your bid of ${formatINR(bid.bid_amount)} on ${bid.product_name} was accepted! Order #${fnResult.data.order_id} created`,
+        link: `/delivery/${fnResult.data.order_id}`
+      }),
+      ...rejectedRetailerIds.map((rId) =>
+        createNotification({
+          recipientId: rId,
+          senderId: farmerId,
+          role: 'retailer',
+          type: 'BID_REJECTED',
+          title: 'Bid Closed',
+          message: `Another bid was accepted for ${bid.product_name}`,
+          link: `/products/${bid.product_id}`
+        })
+      )
+    ]);
 
     res.status(200).json({
       success: true,
-      message: 'Bid accepted successfully! Order has been created.',
+      message: fnResult.message,
       data: {
-        bid_id: bidId,
-        order_id: order?.id,
-        order_amount: orderAmount,
-        quantity: bid.quantity,
-        product_name: bid.product.name,
-        retailer_name: bid.retailer.name,
-        status: 'confirmed'
+        bid_id: fnResult.data.bid_id,
+        order_id: fnResult.data.order_id,
+        order_amount: fnResult.data.escrow_amount,
+        currency: 'INR',
+        tracking_id: fnResult.data.tracking_id,
+        quantity: parseFloat(bid.quantity),
+        quantity_requested: parseFloat(bid.quantity),
+        product_name: bid.product_name,
+        retailer_name: bid.retailer_name,
+        status: 'ORDER_CREATED',
+        order_status: 'ORDER_CREATED',
+        escrow_status: 'ESCROW_PENDING'
       }
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     console.error('Accept bid error:', error);
     res.status(500).json({
       success: false,
       message: 'Error accepting bid.',
       error: error.message
     });
+  } finally {
+    client.release();
   }
 };
 
@@ -412,20 +489,22 @@ const rejectBid = async (req, res) => {
     const { bidId } = req.params;
     const farmerId = req.user.id;
 
-    // Verify bid exists and belongs to farmer's product
-    const [bids] = await db.query(
-      'SELECT * FROM bid_details WHERE id = ?',
+    const { rows } = await db.query(
+      `SELECT b.id, b.product_id, b.retailer_id, b.status, p.farmer_id, p.name AS product_name
+       FROM bids b
+       JOIN products p ON b.product_id = p.id
+       WHERE b.id = $1`,
       [bidId]
     );
 
-    if (bids.length === 0) {
+    if (rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Bid not found.'
       });
     }
 
-    const bid = bids[0];
+    const bid = rows[0];
 
     if (bid.farmer_id !== farmerId) {
       return res.status(403).json({
@@ -441,11 +520,20 @@ const rejectBid = async (req, res) => {
       });
     }
 
-    // Update bid status to rejected
     await db.query(
-      'UPDATE bids SET status = "rejected", updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      "UPDATE bids SET status = 'rejected', updated_at = NOW() WHERE id = $1",
       [bidId]
     );
+
+    await createNotification({
+      recipientId: bid.retailer_id,
+      senderId: farmerId,
+      role: 'retailer',
+      type: 'BID_REJECTED',
+      title: 'Bid Declined',
+      message: `Your bid on ${bid.product_name} was declined`,
+      link: `/products/${bid.product_id}`
+    });
 
     res.status(200).json({
       success: true,
@@ -470,20 +558,19 @@ const cancelBid = async (req, res) => {
     const { bidId } = req.params;
     const retailerId = req.user.id;
 
-    // Verify bid exists and belongs to retailer
-    const [bids] = await db.query(
-      'SELECT retailer_id, status FROM bids WHERE id = ?',
+    const { rows } = await db.query(
+      'SELECT retailer_id, status FROM bids WHERE id = $1',
       [bidId]
     );
 
-    if (bids.length === 0) {
+    if (rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Bid not found.'
       });
     }
 
-    const bid = bids[0];
+    const bid = rows[0];
 
     if (bid.retailer_id !== retailerId) {
       return res.status(403).json({
@@ -499,8 +586,7 @@ const cancelBid = async (req, res) => {
       });
     }
 
-    // Delete bid
-    await db.query('DELETE FROM bids WHERE id = ?', [bidId]);
+    await db.query('DELETE FROM bids WHERE id = $1', [bidId]);
 
     res.status(200).json({
       success: true,
@@ -519,7 +605,9 @@ const cancelBid = async (req, res) => {
 module.exports = {
   getBidsByProduct,
   getRetailerBids,
+  getMyBids: getRetailerBids,
   getFarmerBids,
+  getReceivedBids: getFarmerBids,
   placeBid,
   acceptBid,
   rejectBid,
