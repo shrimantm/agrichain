@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom';
+import NotificationBell from './NotificationBell';
 
 const Navbar = ({ user, onLogout }) => {
   return (
@@ -18,14 +19,21 @@ const Navbar = ({ user, onLogout }) => {
                   Welcome, <span className="font-semibold">{user.name}</span>
                 </span>
                 <span className="px-3 py-1 bg-primary-100 text-primary-700 rounded-full text-sm">
-                  {user.role === 'farmer' ? '🧑‍🌾 Farmer' : '🏪 Retailer'}
+                  {user.role === 'farmer' ? '🧑‍🌾 Farmer' : user.role === 'admin' ? '🛡️ Admin' : '🏪 Retailer'}
                 </span>
                 <Link
-                  to={user.role === 'farmer' ? '/farmer/dashboard' : '/retailer/dashboard'}
+                  to={
+                    user.role === 'farmer'
+                      ? '/farmer/dashboard'
+                      : user.role === 'admin'
+                        ? '/admin/dashboard'
+                        : '/retailer/dashboard'
+                  }
                   className="text-primary-600 hover:text-primary-700 font-medium"
                 >
                   Dashboard
                 </Link>
+                <NotificationBell user={user} />
                 <button
                   onClick={onLogout}
                   className="px-4 py-2 bg-red-500 text-white rounded-lg hover:bg-red-600 transition"

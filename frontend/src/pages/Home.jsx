@@ -25,7 +25,11 @@ const Home = ({ user, onLogin }) => {
 
   useEffect(() => {
     loadProducts();
-  }, []);
+    if (!user && sessionStorage.getItem('openLoginModal') === 'true') {
+      sessionStorage.removeItem('openLoginModal');
+      setShowLogin(true);
+    }
+  }, [user]);
 
   const loadProducts = async () => {
     setLoading(true);
@@ -48,6 +52,8 @@ const Home = ({ user, onLogin }) => {
       // Redirect to dashboard
       if (response.data.user.role === 'farmer') {
         navigate('/farmer/dashboard');
+      } else if (response.data.user.role === 'admin') {
+        navigate('/admin/dashboard');
       } else {
         navigate('/retailer/dashboard');
       }
@@ -65,6 +71,8 @@ const Home = ({ user, onLogin }) => {
       // Redirect to dashboard
       if (response.data.user.role === 'farmer') {
         navigate('/farmer/dashboard');
+      } else if (response.data.user.role === 'admin') {
+        navigate('/admin/dashboard');
       } else {
         navigate('/retailer/dashboard');
       }

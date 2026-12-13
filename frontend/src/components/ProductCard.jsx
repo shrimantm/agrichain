@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { productsAPI } from '../services/api';
+import { formatCurrency } from '../utils/formatCurrency';
 
 const ProductCard = ({ product }) => {
   const imageUrl = productsAPI.getImage(product.id);
@@ -32,7 +33,7 @@ const ProductCard = ({ product }) => {
 
         <div className="flex justify-between items-center mb-3">
           <span className="text-2xl font-bold text-primary-600">
-            ${product.base_price}
+            {formatCurrency(product.base_price)}
             <span className="text-sm text-gray-500">/{product.unit || 'kg'}</span>
           </span>
           <span className="text-gray-600">

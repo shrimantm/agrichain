@@ -1,28 +1,105 @@
-const DeliveryTracker = ({ timeline, orderStatus }) => {
+import { useState, useEffect } from 'react';
+import { getSocket, joinOrderRoom, leaveOrderRoom } from '../services/socket';
+
+const DeliveryTracker = ({ orderId, timeline = [], orderStatus, escrowStatus }) => {
+  const [liveTimeline, setLiveTimeline] = useState(timeline);
+  const [liveStatus, setLiveStatus] = useState(orderStatus);
+  const [liveEscrowStatus, setLiveEscrowStatus] = useState(escrowStatus);
+
+  useEffect(() => {
+    setLiveTimeline(timeline);
+  }, [timeline]);
+
+  useEffect(() => {
+    setLiveStatus(orderStatus);
+  }, [orderStatus]);
+
+  useEffect(() => {
+    setLiveEscrowStatus(escrowStatus);
+  }, [escrowStatus]);
+
+  useEffect(() => {
+    if (!orderId) return undefined;
+
+    const socket = getSocket();
+    joinOrderRoom(orderId);
+
+    const handleDeliveryUpdated = (payload) => {
+      if (Number(payload?.orderId) !== Number(orderId)) return;
+      if (payload.orderStatus) {
+        setLiveStatus(payload.orderStatus);
+      }
+      if (payload.log) {
+        const entry = {
+          status: payload.log.status,
+          timestamp: payload.log.timestamp,
+          location: payload.log.location,
+          notes: payload.log.notes,
+          vehicle_number: payload.log.vehicle_number || '',
+        };
+        setLiveTimeline((prev) => {
+          const exists = prev.some(
+            (item) =>
+              item.status === entry.status &&
+              String(item.timestamp) === String(entry.timestamp)
+          );
+          return exists ? prev : [...prev, entry];
+        });
+      }
+    };
+
+    const handleEscrowUpdated = (payload) => {
+      if (Number(payload?.orderId) !== Number(orderId)) return;
+      if (payload.order_status) setLiveStatus(payload.order_status);
+      if (payload.escrow_status) setLiveEscrowStatus(payload.escrow_status);
+    };
+
+    socket.on('delivery:updated', handleDeliveryUpdated);
+    socket.on('escrow:updated', handleEscrowUpdated);
+
+    return () => {
+      socket.off('delivery:updated', handleDeliveryUpdated);
+      socket.off('escrow:updated', handleEscrowUpdated);
+      leaveOrderRoom(orderId);
+    };
+  }, [orderId]);
+
   const statusSteps = [
-    { key: 'pending', label: 'Order Placed', icon: '📦' },
-    { key: 'in_transit', label: 'In Transit', icon: '🚚' },
-    { key: 'delivered', label: 'Delivered', icon: '✅' },
+    { key: 'ORDER_CREATED', label: 'Order Created', icon: '📦' },
+    { key: 'ESCROW_FUNDED', label: 'Escrow Funded', icon: '🛡️' },
+    { key: 'IN_TRANSIT', label: 'In Transit', icon: '🚚' },
+    { key: 'DELIVERED', label: 'Delivered', icon: '📬' },
+    { key: 'COMPLETED', label: 'Payment Released', icon: '✅' },
   ];
 
   const getCurrentStepIndex = () => {
-    const index = statusSteps.findIndex((step) => step.key === orderStatus);
-    return index >= 0 ? index : 0;
+    if (liveStatus === 'COMPLETED' || liveEscrowStatus === 'RELEASED') return 4;
+    if (liveStatus === 'DELIVERED') return 3;
+    if (['DISPATCHED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(liveStatus)) return 2;
+    if (['HELD', 'DISPUTED'].includes(liveEscrowStatus)) return 1;
+    return 0;
   };
 
   const currentStepIndex = getCurrentStepIndex();
 
   return (
     <div className="bg-white rounded-lg shadow-md p-6">
-      <h2 className="text-2xl font-bold text-gray-800 mb-6">Delivery Tracking</h2>
+      <div className="flex justify-between items-center mb-6">
+        <h2 className="text-2xl font-bold text-gray-800">Order & Delivery Progress</h2>
+        {liveStatus === 'CANCELLED' && (
+          <span className="px-3 py-1 bg-red-100 text-red-700 rounded-full text-xs font-bold">
+            CANCELLED
+          </span>
+        )}
+      </div>
 
-      {/* Progress Bar */}
+      {/* 5-Stage Progress Stepper */}
       <div className="mb-8">
-        <div className="flex justify-between items-center">
+        <div className="flex justify-between items-start">
           {statusSteps.map((step, index) => (
-            <div key={step.key} className="flex flex-col items-center flex-1">
+            <div key={step.key} className="relative flex flex-col items-center flex-1">
               <div
-                className={`w-12 h-12 rounded-full flex items-center justify-center text-2xl mb-2 ${
+                className={`z-10 w-12 h-12 rounded-full flex items-center justify-center text-xl mb-2 ${
                   index <= currentStepIndex
                     ? 'bg-primary-500 text-white'
                     : 'bg-gray-200 text-gray-400'
@@ -31,7 +108,7 @@ const DeliveryTracker = ({ timeline, orderStatus }) => {
                 {step.icon}
               </div>
               <span
-                className={`text-sm text-center ${
+                className={`text-xs sm:text-sm text-center px-1 ${
                   index <= currentStepIndex ? 'text-primary-700 font-semibold' : 'text-gray-500'
                 }`}
               >
@@ -39,7 +116,7 @@ const DeliveryTracker = ({ timeline, orderStatus }) => {
               </span>
               {index < statusSteps.length - 1 && (
                 <div
-                  className={`h-1 w-full mt-2 ${
+                  className={`h-1 ${
                     index < currentStepIndex ? 'bg-primary-500' : 'bg-gray-200'
                   }`}
                   style={{ position: 'absolute', top: '24px', left: '50%', width: '100%' }}
@@ -53,13 +130,16 @@ const DeliveryTracker = ({ timeline, orderStatus }) => {
       {/* Timeline */}
       <div className="space-y-4">
         <h3 className="text-lg font-semibold text-gray-800 mb-4">Delivery Timeline</h3>
-        {timeline && timeline.length > 0 ? (
+        {liveTimeline && liveTimeline.length > 0 ? (
           <div className="space-y-3">
-            {timeline.map((log, index) => (
+            {liveTimeline.map((log, index) => (
               <div key={index} className="flex items-start border-l-4 border-primary-500 pl-4 py-2">
                 <div className="flex-1">
                   <p className="font-semibold text-gray-800">{log.status}</p>
-                  <p className="text-sm text-gray-600">{log.location}</p>
+                  <p className="text-sm text-gray-600">
+                    {log.location}
+                    {log.vehicle_number ? ` • Vehicle: ${log.vehicle_number}` : ''}
+                  </p>
                   {log.notes && <p className="text-sm text-gray-500 italic">{log.notes}</p>}
                   <p className="text-xs text-gray-400 mt-1">
                     {new Date(log.timestamp).toLocaleString()}

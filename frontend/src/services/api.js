@@ -34,7 +34,8 @@ api.interceptors.response.use(
     if (error.response?.status === 401) {
       localStorage.removeItem('token');
       localStorage.removeItem('user');
-      window.location.href = '/login';
+      sessionStorage.setItem('openLoginModal', 'true');
+      window.location.href = '/';
     }
     return Promise.reject(error.response?.data || error.message);
   }
@@ -77,9 +78,21 @@ export const ordersAPI = {
   getAll: () => api.get('/orders'),
   getById: (id) => api.get(`/orders/${id}`),
   getStats: () => api.get('/orders/stats'),
-  releaseEscrow: (orderId) => api.post(`/orders/release-escrow/${orderId}`),
-  refundEscrow: (orderId) => api.post(`/orders/refund-escrow/${orderId}`),
+  fundEscrow: (orderId, data) => api.post(`/orders/${orderId}/fund-escrow`, data),
+  releaseEscrow: (orderId, data) => api.post(`/orders/release-escrow/${orderId}`, data),
+  refundEscrow: (orderId, data) => api.post(`/orders/refund-escrow/${orderId}`, data),
+  fileDispute: (orderId, reason) => api.post(`/orders/${orderId}/dispute`, { reason }),
   updateStatus: (orderId, status) => api.put(`/orders/${orderId}/status`, { order_status: status }),
+};
+
+// Admin API
+export const adminAPI = {
+  getUsers: (params) => api.get('/admin/users', { params }),
+  verifyUser: (userId, verified = true) => api.patch(`/admin/users/${userId}/verify`, { verified }),
+  getOrders: (params) => api.get('/admin/orders', { params }),
+  getDisputes: () => api.get('/admin/disputes'),
+  resolveDispute: (orderId, decision, notes) =>
+    api.post(`/admin/disputes/${orderId}/resolve`, { decision, notes }),
 };
 
 // Delivery API
@@ -90,6 +103,13 @@ export const deliveryAPI = {
   markComplete: (orderId, data) => api.put(`/delivery/${orderId}/complete`, data),
   addReview: (data) => api.post('/delivery/review', data),
   getFarmerReviews: (farmerId) => api.get(`/delivery/reviews/farmer/${farmerId}`),
+};
+
+// Notifications API
+export const notificationsAPI = {
+  getAll: (params) => api.get('/notifications', { params }),
+  markAsRead: (id) => api.patch(`/notifications/${id}/read`),
+  markAllAsRead: () => api.patch('/notifications/read-all'),
 };
 
 export default api;
