@@ -18,7 +18,7 @@
   "variable": [
     {
       "key": "baseUrl",
-      "value": "http://localhost:3000/api",
+      "value": "http://localhost:5000/api",
       "type": "string"
     },
     {
@@ -307,6 +307,18 @@
           }
         },
         {
+          "name": "Fund Escrow",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/1/fund-escrow",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders", "1", "fund-escrow"]
+            }
+          }
+        },
+        {
           "name": "Release Escrow (Stored Procedure)",
           "request": {
             "method": "POST",
@@ -315,6 +327,22 @@
               "raw": "{{baseUrl}}/orders/release-escrow/1",
               "host": ["{{baseUrl}}"],
               "path": ["orders", "release-escrow", "1"]
+            }
+          }
+        },
+        {
+          "name": "File Dispute",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Damaged goods upon arrival\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/orders/1/dispute",
+              "host": ["{{baseUrl}}"],
+              "path": ["orders", "1", "dispute"]
             }
           }
         },
@@ -404,6 +432,79 @@
               "raw": "{{baseUrl}}/delivery/review",
               "host": ["{{baseUrl}}"],
               "path": ["delivery", "review"]
+            }
+          }
+        },
+        {
+          "name": "Get Farmer Reviews",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/delivery/reviews/farmer/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["delivery", "reviews", "farmer", "1"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin",
+      "item": [
+        {
+          "name": "Get All Users",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/users",
+              "host": ["{{baseUrl}}"],
+              "path": ["admin", "users"]
+            }
+          }
+        },
+        {
+          "name": "Verify User",
+          "request": {
+            "method": "PATCH",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"verified\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/admin/users/1/verify",
+              "host": ["{{baseUrl}}"],
+              "path": ["admin", "users", "1", "verify"]
+            }
+          }
+        },
+        {
+          "name": "Get Disputes",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/disputes",
+              "host": ["{{baseUrl}}"],
+              "path": ["admin", "disputes"]
+            }
+          }
+        },
+        {
+          "name": "Resolve Dispute",
+          "request": {
+            "method": "POST",
+            "header": [{"key": "Content-Type", "value": "application/json"}],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"release\",\n  \"notes\": \"Delivery verified\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/admin/disputes/1/resolve",
+              "host": ["{{baseUrl}}"],
+              "path": ["admin", "disputes", "1", "resolve"]
             }
           }
         }

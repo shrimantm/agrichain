@@ -6,10 +6,10 @@
 
 ### Backend
 - **Node.js + Express** - REST API server
-- **MySQL** - Structured data (users, products, bids, orders)
-- **MongoDB** - Unstructured data (images, logs, reviews)
-- **JWT** - Authentication & authorization
-- **Bcrypt** - Password hashing
+- **PostgreSQL 16 (`pg`)** - Structured data (users, products, bids, orders, escrow ledger) & PL/pgSQL functions
+- **MongoDB** - Unstructured data (GridFS product images, delivery logs, reviews)
+- **Socket.IO** - Real-time bidding, delivery tracking & escrow updates
+- **JWT + Bcrypt** - Authentication & Role-Based Access Control (`farmer`, `retailer`, `admin`)
 
 ### Frontend
 - **React 18** - UI library
@@ -122,77 +122,45 @@ dbms_project/
 cd c:\dbms_project
 ```
 
-### 2️⃣ Setup Supabase Database
+### 2️⃣ Start Databases with Docker Compose
 
-**Create your Supabase project:**
-1. Go to [Supabase](https://supabase.com/) and create account
-2. Create a new project 
-3. Go to SQL Editor in your dashboard
-4. Run the schema from `backend/sql/supabase_schema.sql`
-5. Run the functions from `backend/sql/supabase_functions.sql`
-6. Get your Project URL and anon key from Settings → API
+```bash
+# Start PostgreSQL (host port 5434) and MongoDB (host port 27018)
+docker-compose up -d postgres mongodb
 
-### 3️⃣ Setup MongoDB Atlas
+# Or build and run the entire stack (PostgreSQL, MongoDB, Backend, Frontend)
+docker-compose up --build -d
+```
 
-**Create MongoDB Atlas cluster:**
-1. Go to [MongoDB Atlas](https://cloud.mongodb.com/)
-2. Create a free account and new cluster
-3. Create a database user with read/write permissions
-4. Whitelist your IP address or use 0.0.0.0/0 for development
-5. Get your connection string (should look like: `mongodb+srv://<username>:<password>@cluster0.fwkn4.mongodb.net/`)
+PostgreSQL automatically initializes tables, views, and PL/pgSQL functions on first boot from `backend/sql/supabase_schema.sql` and `backend/sql/supabase_functions.sql`.
 
-MongoDB collections will be created automatically by the application.
-
-### 4️⃣ Backend Setup
+### 3️⃣ Seed & Run Backend Locally (Optional Dev Mode)
 
 ```bash
 cd backend
-
-# Install dependencies
 npm install
-
-# Create .env file from example
 copy .env.example .env
 
-# Edit .env with your database credentials
-# SUPABASE_URL=https://your-project.supabase.co
-# SUPABASE_ANON_KEY=your_supabase_anon_key
-# MONGO_URI=mongodb+srv://<your_username>:<your_password>@cluster0.fwkn4.mongodb.net/?appName=Cluster0
-# MONGO_DB=agrichain
-# JWT_SECRET=your_super_secret_jwt_key_replace_this_in_production
-# PORT=5000
-
-# Setup database (first time only)
+# Seed sample farmers, retailers, admin, products, bids, orders & reviews
 npm run setup-db
 
-# Start backend server
+# Start backend server on http://localhost:5000
 npm run dev
 ```
 
-Backend will run on `http://localhost:5000`
-
-### 5️⃣ Frontend Setup
+### 4️⃣ Frontend Setup (Optional Dev Mode)
 
 ```bash
 cd frontend
-
-# Install dependencies
 npm install
-
-# Create .env file (optional)
-# VITE_API_URL=http://localhost:5000
-
-# Start development server
 npm run dev
 ```
 
-Frontend will run on `http://localhost:5173`
+Frontend will run on `http://localhost:5173`.
 
 ---
 
-## 🐳 Docker Setup (Alternative)
-
-### Run everything with Docker Compose:
+## 🐳 Docker Setup
 
 ```bash
 # Build and start all services
@@ -201,14 +169,17 @@ docker-compose up --build
 # Run in detached mode
 docker-compose up -d
 
+# Seed sample data inside Docker databases
+cd backend && npm run setup-db
+
 # Stop all services
 docker-compose down
 ```
 
 **Services:**
-- MySQL: `localhost:3306`
-- MongoDB: `localhost:27017`
-- Backend: `http://localhost:3000`
+- PostgreSQL: `localhost:5434` (container `5432`)
+- MongoDB: `localhost:27018` (container `27017`)
+- Backend API & Socket.IO: `http://localhost:5000`
 - Frontend: `http://localhost:5173`
 
 ---
